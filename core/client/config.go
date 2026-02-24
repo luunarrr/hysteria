@@ -12,10 +12,12 @@ import (
 )
 
 const (
-	defaultStreamReceiveWindow = 8388608                            // 8MB
-	defaultConnReceiveWindow   = defaultStreamReceiveWindow * 5 / 2 // 20MB
-	defaultMaxIdleTimeout      = 30 * time.Second
-	defaultKeepAlivePeriod     = 10 * time.Second
+	defaultStreamReceiveWindow    = 8388608                            // 8MB
+	defaultConnReceiveWindow      = defaultStreamReceiveWindow * 5 / 2 // 20MB
+	defaultPPPStreamReceiveWindow = 262144                             // 256KB
+	defaultPPPConnReceiveWindow   = 524288                             // 512KB
+	defaultMaxIdleTimeout         = 30 * time.Second
+	defaultKeepAlivePeriod        = 10 * time.Second
 )
 
 type Config struct {
@@ -27,6 +29,7 @@ type Config struct {
 	CongestionConfig CongestionConfig
 	BandwidthConfig  BandwidthConfig
 	FastOpen         bool
+	PPPMode          bool // Enable datagram dispatcher for PPP datagram mode (dataStreams=0)
 
 	filled bool // whether the fields have been verified and filled
 }
@@ -43,23 +46,29 @@ func (c *Config) verifyAndFill() error {
 	if c.ServerAddr == nil {
 		return errors.ConfigError{Field: "ServerAddr", Reason: "must be set"}
 	}
+	streamWin := uint64(defaultStreamReceiveWindow)
+	connWin := uint64(defaultConnReceiveWindow)
+	if c.PPPMode {
+		streamWin = defaultPPPStreamReceiveWindow
+		connWin = defaultPPPConnReceiveWindow
+	}
 	if c.QUICConfig.InitialStreamReceiveWindow == 0 {
-		c.QUICConfig.InitialStreamReceiveWindow = defaultStreamReceiveWindow
+		c.QUICConfig.InitialStreamReceiveWindow = streamWin
 	} else if c.QUICConfig.InitialStreamReceiveWindow < 16384 {
 		return errors.ConfigError{Field: "QUICConfig.InitialStreamReceiveWindow", Reason: "must be at least 16384"}
 	}
 	if c.QUICConfig.MaxStreamReceiveWindow == 0 {
-		c.QUICConfig.MaxStreamReceiveWindow = defaultStreamReceiveWindow
+		c.QUICConfig.MaxStreamReceiveWindow = streamWin
 	} else if c.QUICConfig.MaxStreamReceiveWindow < 16384 {
 		return errors.ConfigError{Field: "QUICConfig.MaxStreamReceiveWindow", Reason: "must be at least 16384"}
 	}
 	if c.QUICConfig.InitialConnectionReceiveWindow == 0 {
-		c.QUICConfig.InitialConnectionReceiveWindow = defaultConnReceiveWindow
+		c.QUICConfig.InitialConnectionReceiveWindow = connWin
 	} else if c.QUICConfig.InitialConnectionReceiveWindow < 16384 {
 		return errors.ConfigError{Field: "QUICConfig.InitialConnectionReceiveWindow", Reason: "must be at least 16384"}
 	}
 	if c.QUICConfig.MaxConnectionReceiveWindow == 0 {
-		c.QUICConfig.MaxConnectionReceiveWindow = defaultConnReceiveWindow
+		c.QUICConfig.MaxConnectionReceiveWindow = connWin
 	} else if c.QUICConfig.MaxConnectionReceiveWindow < 16384 {
 		return errors.ConfigError{Field: "QUICConfig.MaxConnectionReceiveWindow", Reason: "must be at least 16384"}
 	}
@@ -121,6 +130,7 @@ type QUICConfig struct {
 	DisablePathMTUDiscovery        bool // The server may still override this to true on unsupported platforms.
 	DisableGSO                     bool
 	DisableChromeParrot            bool // Chrome QUIC fingerprint parroting is on by default.
+	InitialDestConnectionID        []byte
 }
 
 type CongestionConfig struct {
