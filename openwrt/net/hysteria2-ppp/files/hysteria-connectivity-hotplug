@@ -1,0 +1,53 @@
+# Installed as /etc/hotplug.d/connectivity/20-hysteria.
+#
+# connectivityd announces every verdict through /sbin/hotplug-call, which SOURCES
+# every file in this directory rather than executing them. Three consequences,
+# and all three are why this file is as short as it is.
+#
+# "return", never "exit". hotplug-call sources each script inside a subshell of
+# its own --
+#
+#	for script in $(ls /etc/hotplug.d/$1/* 2>&-); do (
+#		[ -f $script ] && . $script
+#	); done
+#
+# -- and "return" ends a sourced file whether or not that subshell is there.
+#
+# No shebang and mode 644, because nothing execs this.
+#
+# The work itself happens in a child that is started in the background, so that
+# this file returns at once. hotplug-call waits on each script in turn, and
+# connectivityd runs one hotplug-call at a time, in the order of its
+# announcements, so anything that waits here delays every other script in the
+# directory and every later announcement -- and the gate takes a lock. The
+# child of one announcement can therefore still be running when the child of
+# the next one starts, which is what the gate's lock serialises.
+
+[ "$ACTION" = change ] || return 0
+
+# Where the gate's front end is installed. A function, defined here unless one
+# is already there, so that a suite can source this file against a stand-in. A
+# shell function cannot arrive through the environment, and hotplug-call gives
+# each script a subshell of its own, so on a router this is always the
+# definition below.
+command -v hysteria_dialgate_bin >/dev/null 2>&1 ||
+	hysteria_dialgate_bin() { echo /usr/libexec/hysteria2-ppp-dialgate; }
+
+[ -x "$(hysteria_dialgate_bin)" ] || return 0
+
+# Every state, not just "portal". Releasing a held interface is as much this
+# script's job as holding one, "full" is the verdict that releases, and a
+# verdict this version does not recognise is refused by the gate itself rather
+# than by a case list here that would have to be kept in step with somebody
+# else's vocabulary.
+[ -n "$UPLINK" ] && [ -n "$CONNECTIVITY" ] || return 0
+
+# REPEAT is deliberately not tested. A re-announcement is not a transition, but
+# it is the only thing that will ever notice an interface which has gone down
+# since the transition and can now be held -- and a portal re-announces every
+# thirty seconds precisely so that consumers watching one have something current
+# to read. It is also how connectivityd says that it cannot measure an uplink
+# whose state was already "unknown": that verdict changes the reason and not the
+# state, so it arrives as a repeat, and it is one that lifts a hold.
+"$(hysteria_dialgate_bin)" apply "$UPLINK" "$CONNECTIVITY" \
+	>/dev/null 2>&1 </dev/null &

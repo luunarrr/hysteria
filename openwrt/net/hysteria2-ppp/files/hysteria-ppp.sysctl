@@ -1,0 +1,4 @@
+# Raise kernel socket buffer ceilings so Hysteria2 QUIC datagram links can
+# size UDP buffers for high-BDP WAN paths above OpenWrt's 212 KB default.
+net.core.rmem_max=4194304
+net.core.wmem_max=4194304

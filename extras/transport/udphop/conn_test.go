@@ -4,9 +4,11 @@ import (
 	"errors"
 	"net"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/apernet/hysteria/extras/v2/utils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -149,7 +151,8 @@ func TestRecvLoopTimeoutIsNotFatal(t *testing.T) {
 		},
 	}
 	u := &udpHopPacketConn{
-		Addr:      &net.UDPAddr{},
+		Addr:      &UDPHopAddr{IP: net.IPv4(127, 0, 0, 1), Ranges: utils.PortUnion{{Start: 1, End: 1}}, PortStr: "1"},
+		PortCount: 1,
 		recvQueue: make(chan *udpPacket, 2),
 		closeChan: make(chan struct{}),
 		bufPool: sync.Pool{New: func() any {
@@ -174,8 +177,8 @@ func TestHopReappliesStoredDeadlines(t *testing.T) {
 	secondConn := &stubPacketConn{}
 	listenCalls := 0
 	u := &udpHopPacketConn{
-		Addr:  &net.UDPAddr{},
-		Addrs: []net.Addr{&net.UDPAddr{Port: 1}},
+		Addr:      &UDPHopAddr{IP: net.IPv4(127, 0, 0, 1), Ranges: utils.PortUnion{{Start: 1, End: 1}}, PortStr: "1"},
+		PortCount: 1,
 		ListenUDPFunc: func() (net.PacketConn, error) {
 			listenCalls++
 			if listenCalls == 1 {
@@ -242,4 +245,71 @@ func TestNextHopIntervalWithinRange(t *testing.T) {
 		require.GreaterOrEqual(t, d, 10*time.Second)
 		require.LessOrEqual(t, d, 30*time.Second)
 	}
+}
+
+func TestResolveUDPHopAddrCompactRangeLookup(t *testing.T) {
+	addr, err := ResolveUDPHopAddr("127.0.0.1:443,20000-50000")
+	require.NoError(t, err)
+	require.Equal(t, 1+30001, addr.PortCount())
+	require.Equal(t, 443, addr.AddrAt(0).Port)
+	require.Equal(t, 20000, addr.AddrAt(1).Port)
+	require.Equal(t, 35000, addr.AddrAt(1+15000).Port)
+	require.Equal(t, 50000, addr.AddrAt(addr.PortCount()-1).Port)
+	require.Nil(t, addr.AddrAt(addr.PortCount()))
+}
+
+type rawControlStubConn struct {
+	stubPacketConn
+	fd         uintptr
+	controlled []uintptr
+}
+
+type stubRawConn struct {
+	conn *rawControlStubConn
+}
+
+func (r stubRawConn) Control(f func(fd uintptr)) error {
+	r.conn.mu.Lock()
+	r.conn.controlled = append(r.conn.controlled, r.conn.fd)
+	r.conn.mu.Unlock()
+	f(r.conn.fd)
+	return nil
+}
+
+func (r stubRawConn) Read(f func(fd uintptr) (done bool)) error  { return nil }
+func (r stubRawConn) Write(f func(fd uintptr) (done bool)) error { return nil }
+
+func (c *rawControlStubConn) SyscallConn() (syscall.RawConn, error) {
+	return stubRawConn{conn: c}, nil
+}
+
+func TestHopReplaysRawSocketControls(t *testing.T) {
+	first := &rawControlStubConn{fd: 101}
+	second := &rawControlStubConn{fd: 202}
+	listenCalls := 0
+	u := &udpHopPacketConn{
+		Addr:      &UDPHopAddr{IP: net.IPv4(127, 0, 0, 1), Ranges: utils.PortUnion{{Start: 443, End: 444}}, PortStr: "443-444"},
+		PortCount: 2,
+		ListenUDPFunc: func() (net.PacketConn, error) {
+			listenCalls++
+			return second, nil
+		},
+		currentConn: first,
+		closeChan:   make(chan struct{}),
+		bufPool: sync.Pool{New: func() any {
+			return make([]byte, udpBufferSize)
+		}},
+	}
+
+	sc, err := u.SyscallConn()
+	require.NoError(t, err)
+	var seen []uintptr
+	require.NoError(t, sc.Control(func(fd uintptr) {
+		seen = append(seen, fd)
+	}))
+	require.Equal(t, []uintptr{101}, seen)
+
+	u.hop(5 * time.Second)
+	require.Equal(t, 1, listenCalls)
+	require.Equal(t, []uintptr{101, 202}, seen, "hop must replay stored raw socket control callbacks onto the new UDP socket")
 }

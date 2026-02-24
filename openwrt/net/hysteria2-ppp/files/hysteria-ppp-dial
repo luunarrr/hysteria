@@ -1,0 +1,177 @@
+#!/bin/sh
+# The pty command for the pppd that netifd runs.
+#
+#   hysteria-ppp-dial <interface> <slot-count>
+#
+# Claims a server slot, then becomes the hysteria client for it. pppd speaks PPP
+# over this process's stdin and stdout, so the exec at the end is not an
+# optimisation -- the client has to inherit the pty directly, with nothing left
+# in between to copy bytes.
+#
+# This exists so that the pppd netifd watches is not tied to one server. It owns
+# the PPP unit, which cannot be transferred, but which server it happens to be
+# dialling is nobody's business but the pool's: if this transport dies, the slot
+# goes back, pppd stays alive holding the bundle, and a supervisor redials that
+# same server as an ordinary member. Nothing about the interface notices.
+
+unset HYSTERIA_TEST_RUN_DIR
+. /usr/libexec/hysteria2-ppp-common
+
+CONFIG="$1"
+COUNT="$2"
+
+[ -n "$CONFIG" ] && [ -n "$COUNT" ] || exit 1
+
+SLOT=""
+
+log() {
+	logger -t hysteria -p "daemon.$1" "$CONFIG: $2"
+}
+
+# These cover the paths that end before the exec below, which is only the
+# no-free-slot case. They cannot cover the client itself ending: exec replaces
+# this shell, and traps go with it.
+#
+# The client is covered by something else. exec keeps the process id, so the pid
+# recorded in the claim is the client's for as long as it runs, and when it exits
+# the claim is left behind with a pid that answers nothing. hysteria_claim_slot
+# reaps exactly that. Releasing is therefore not something this script has to
+# survive long enough to do -- which is the property worth having, because the
+# case that matters is the one where it is killed outright.
+release() {
+	hysteria_release_slot "$CONFIG" "$SLOT"
+}
+trap 'release' EXIT
+trap 'release; exit 143' TERM
+trap 'release; exit 130' INT
+
+if [ -n "$HY_FLOOR_SLOT" ]; then
+	SLOT=$(hysteria_claim_specific_slot "$CONFIG" "$COUNT" "$HY_FLOOR_SLOT") ||
+		SLOT=$(hysteria_claim_slot "$CONFIG" "$COUNT") || {
+		log err "no free server slot to dial"
+		exit 1
+	}
+	HYSTERIA_PPP_ADMISSION=off
+	export HYSTERIA_PPP_ADMISSION
+elif ! SLOT=$(hysteria_claim_slot "$CONFIG" "$COUNT"); then
+	# Every server is already being dialled by a supervisor. Nothing useful is
+	# left to do here, and exiting hands pppd a hangup it will report normally.
+	log err "no free server slot to dial"
+	exit 1
+fi
+
+log notice "dialling $(hysteria_server_of "$CONFIG" "$SLOT") (slot $SLOT)"
+
+# This is the last thing this process can say about itself. exec replaces the
+# shell, so "dialling" is not a stage it passes through on the way to something
+# better -- it is the shell-side state for as long as the client runs, and the
+# client's own file below is what moves it on.
+#
+# Recording $$ rather than a pid learned later is correct for the same reason the
+# claim needs no retarget here: exec keeps the process id, so this names the
+# client from the moment it starts.
+hysteria_state_write "$CONFIG" "$SLOT" \
+	"pid=$$" "role=holder" "state=dialling" "since=$(hysteria_uptime)"
+
+# HYSTERIA_PPP_STATUS is where a terminal failure is recorded for the protocol
+# handler's teardown to read back. Only this dialer writes the interface-level
+# status file -- a member link's failure is its own, and netifd has one error
+# channel per interface.
+HYSTERIA_PPP_STATUS="/var/run/hysteria-$CONFIG.status"
+export HYSTERIA_PPP_STATUS
+
+# HYSTERIA_PPP_STATE is the other half, and it is per slot rather than per
+# interface: the status file answers "should netifd stop retrying this
+# interface", which is one question with one answer, while this answers "is this
+# particular server connected", which is the question a bundle has N of.
+#
+# It is also the only source for that answer. The shell can see that a process is
+# alive, which is not the same fact -- a client whose QUIC handshake is being
+# refused every two seconds is just as alive as one carrying traffic.
+HYSTERIA_PPP_STATE=$(hysteria_slot_client "$CONFIG" "$SLOT")
+export HYSTERIA_PPP_STATE
+
+# Where this slot records the link MRU its session supports, at every
+# session-up. Per slot for the same reason as the file above: a bundle's links
+# can reach their servers by different paths, and the next bring-up takes the
+# narrowest of them. Nothing reads it during this session -- pppd's MRU is
+# already fixed -- which is exactly why it has to be written down.
+#
+# The key goes with it and names the client configuration of this slot: the
+# client copies it into the file, and the next bring-up accepts the file only
+# when the slot still has that configuration. The two are exported together or
+# not at all. Without a key the client records nothing, which is the correct
+# result for a configuration that cannot be read here.
+if HYSTERIA_PPP_MTU_KEY=$(hysteria_mtu_key "$(hysteria_slot_yaml "$CONFIG" "$SLOT")"); then
+	HYSTERIA_PPP_MTU=$(hysteria_slot_mtu "$CONFIG" "$SLOT")
+	export HYSTERIA_PPP_MTU HYSTERIA_PPP_MTU_KEY
+else
+	unset HYSTERIA_PPP_MTU HYSTERIA_PPP_MTU_KEY
+fi
+
+# Where this slot publishes what it carried, for the status page's per-server
+# figures. Per slot like everything else here, and for the strongest version of
+# the same reason: this is the one question about a bundle that has no answer
+# anywhere else on the router.
+HYSTERIA_PPP_BYTES=$(hysteria_slot_bytes "$CONFIG" "$SLOT")
+export HYSTERIA_PPP_BYTES
+
+# Where this slot's client records the host route it installs so that the
+# router's own packets to this server are never handed to the tunnel that is
+# carrying them. Only the client can do this: it is the only thing on the router
+# that knows which of the addresses the server's name resolves to it actually
+# dialled, and it can dial a different one on every reconnect.
+#
+# Set only when the protocol handler asked for it. An unset variable is what
+# switches the whole feature off, and "option nohostroute" on the interface is
+# what leaves it unset -- see the header of proto_hysteria_setup in hysteria.sh
+# for why it is a plain UCI read rather than a declared netifd parameter.
+#
+# HY_ROUTE_PIN arrives in the environment from the pty command line the handler
+# built. An unset HY_ROUTE_PIN means that the pin is off, as a zero does.
+if [ "$HY_ROUTE_PIN" = 1 ]; then
+	HYSTERIA_PPP_ROUTE=$(hysteria_slot_pins "$CONFIG" "$SLOT")
+	export HYSTERIA_PPP_ROUTE
+fi
+
+# fd 2 explicitly, and only fd 2: stdin and stdout are the pty and carry PPP
+# frames, so nothing here may touch them.
+#
+# The status file above records a *terminal* reason -- a credential the server
+# refused, an identity it has no LNS group for. Everything else the client has to
+# say about why it could not reach a server goes to stderr, and without this
+# redirect that is the end of it: pppd logs "LCP: timeout sending
+# Config-Requests" and the client's own account of the failure exists nowhere.
+# An interface that netifd rebuilds at each LCP timeout of pppd cannot then be
+# told apart from one whose concentrator is merely down.
+#
+# Truncated per attempt rather than appended across them, because the holder is
+# one process at a time and teardown replays whatever the last one wrote.
+ERRFILE=$(hysteria_holder_err "$CONFIG")
+CFG=$(hysteria_slot_yaml "$CONFIG" "$SLOT")
+
+GOGC="${GOGC:-$HYSTERIA_CLIENT_GOGC}"
+GOMEMLIMIT="${GOMEMLIMIT:-$HYSTERIA_CLIENT_GOMEMLIMIT}"
+GOMAXPROCS="${GOMAXPROCS:-1}"
+export GOGC GOMEMLIMIT GOMAXPROCS
+
+# Bias the OOM killer away from the bundle holder so a memory spike sacrifices
+# a single replaceable member link rather than collapsing the interface.
+printf '%s\n' -200 2>/dev/null > /proc/self/oom_score_adj || true
+
+# "true", not ":", and stderr redirected before the target: ":" is a POSIX
+# special builtin, so a redirection it cannot open exits this shell outright --
+# taking the transport with it. And the shell writes its "cannot create"
+# diagnostic to whatever stderr is at the moment the failing redirect is
+# processed, so 2>/dev/null has to come first to catch it. That is not
+# tidiness: fd 2 here may still be the pty, and a stray diagnostic on it would
+# be injected into the PPP byte stream.
+if true 2>/dev/null > "$ERRFILE" && chmod 600 "$ERRFILE" 2>/dev/null; then
+	exec /usr/bin/hysteria2-ppp client -c "$CFG" 2>>"$ERRFILE"
+fi
+
+# Falling through rather than failing. An exec whose redirect cannot be opened
+# takes the whole transport with it, and losing the link to protect a diagnostic
+# is the wrong trade in every case.
+log warn "cannot write $ERRFILE, client stderr will not be captured"
+exec /usr/bin/hysteria2-ppp client -c "$CFG"

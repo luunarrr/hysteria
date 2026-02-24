@@ -1,0 +1,1909 @@
+#!/bin/sh
+# The connectivity dial gate: what keeps a hysteria interface from dialling
+# before the WAN underneath it is known to work, and -- much the larger half of
+# this file -- everything that stops it from holding an interface it must not
+# touch.
+#
+# Sourced by /usr/libexec/hysteria2-ppp-dialgate and, for the wait, by the
+# protocol handler; never executed. Kept apart from the front end so the
+# refusals below can be driven directly by tests/dialgate.sh, which is the only
+# way to exercise a rule whose entire content is "and in this case, do nothing".
+#
+# THE WHOLE POLICY, and there is nothing else to it:
+#
+#   connectivity_gate set to 0                     dial
+#   the interface has "option unnumbered"          dial
+#   connectivity_gate names an uplink that
+#   cannot exist                                   dial
+#   no verdict can ever come                       dial
+#   the governing verdict is "full"                dial
+#   anything else                                  hold, until it is "full"
+#
+# The governing verdict is the named uplink's when connectivity_gate names one,
+# and the rollup over every uplink otherwise. Both mechanisms -- the wait inside
+# the protocol handler and the hold taken from a hotplug announcement -- ask
+# that one question.
+#
+# "full" is the only confirmation connectivityd publishes. Every other verdict --
+# portal, limited, none, unknown, a word this version has never heard of, and no
+# verdict at all -- means the WAN has not been measured and found to work, and a
+# QUIC dial over a WAN in that state has nothing to succeed against. The hold
+# therefore does not expire: there is no length of time after which dialling into
+# a WAN that does not work becomes a better idea. It ends when the uplink is
+# confirmed working, when the operator turns the gate off or aims it at a name
+# that cannot be an uplink, or when no verdict can ever come.
+#
+# "No verdict can ever come" is three rules, all in hysteria_dialgate_no_verdict
+# and nowhere else: connectivityd is not installed or not enabled, connectivityd
+# is enabled but is not running, and connectivityd is running but says it cannot
+# probe. A daemon that is running and able to measure is waited for however long
+# it takes.
+#
+# THE MECHANISM is netifd's "available" flag, set with proto_set_available.
+# interface_set_available(false) makes interface_set_up() return without doing
+# anything; setting it true again starts the interface honouring the operator's
+# own "auto" setting, so nothing here has to know how a hysteria interface is
+# brought up. It never touches autostart either, so ifup and ifdown keep meaning
+# exactly what they meant and an interface stopped by AUTH_FAILED stays stopped.
+#
+# WHAT IS NEVER A HOLD. Every failure of this file to do its own job leaves the
+# interface dialling: an unreadable state file, a netifd that does not answer, a
+# configuration that cannot be loaded, a connectivityd that is not installed.
+# Holding on the strength of a test that could not be run would be a hold nobody
+# can inspect. The refusals below are the same idea applied to interfaces this
+# package has no business touching at all.
+
+# The same conditional-source idiom the rest of the package uses: the suite
+# sources the source-tree copies first and has this file use those, and a shipped
+# root process never takes the location of what it sources from the environment.
+# shellcheck disable=SC1091  # installed alongside this file by the package
+command -v hysteria_dialgate_file >/dev/null 2>&1 ||
+	. /usr/libexec/hysteria2-ppp-common
+# shellcheck disable=SC1091  # installed alongside this file by the package
+command -v hysteria_status_valid_name >/dev/null 2>&1 ||
+	. /usr/libexec/hysteria2-ppp-statuslib
+
+# netifd's own helpers rather than hand-rolled notify_proto JSON.
+#
+# The action numbers are netifd's business: proto_set_available is action 5 today
+# and an action that had been renumbered would be silently accepted as something
+# else entirely, with nothing here able to notice. Calling the shipped shell
+# function means this package cannot get that wrong, at whatever version of
+# netifd the router is running.
+#
+# Absolute path because netifd runs its own protocol handlers with the working
+# directory set to /lib/netifd/proto and this script has no such guarantee.
+if ! command -v proto_set_available >/dev/null 2>&1; then
+	# shellcheck disable=SC1091  # shipped by netifd
+	[ -r /lib/netifd/netifd-proto.sh ] && . /lib/netifd/netifd-proto.sh
+fi
+
+# config_get, for the one setting the gate reads. Deliberately a UCI read and not
+# a netifd protocol option: see hysteria_dialgate_wanted.
+if ! command -v config_get >/dev/null 2>&1; then
+	# shellcheck disable=SC1091  # shipped by base-files
+	[ -r /lib/functions.sh ] && . /lib/functions.sh
+fi
+
+# HYSTERIA_DIALGATE_TICK is defined in hysteria2-ppp-common, which this file
+# sources above. Two loops pause for it: the wait in this file, which the
+# protocol handler enters before it dials, and the sweeper's loop in the front
+# end.
+
+# The run directory the paths in hysteria2-ppp-common are built from, for
+# the two places that have to glob it rather than name one file. It must agree
+# with them; it is written out again rather than derived from one of them because
+# taking a directory apart with a parameter expansion to put it back together is
+# the kind of cleverness that survives exactly until somebody renames a file.
+hysteria_dialgate_dir() { echo "${HYSTERIA_TEST_RUN_DIR:-/var/run}"; }
+
+# Where connectivityd publishes what it found. Its README is the contract: the
+# per-uplink files are key='value' for a shell to source, the global one is a
+# bare word and a newline, and both are written before any notification, event or
+# hotplug call leaves that process -- so a script woken by an edge reads the state
+# that woke it rather than racing the writer.
+hysteria_dialgate_uplink_file() { echo "${HYSTERIA_TEST_RUN_DIR:-/var/run}/connectivity/uplink/$1"; }
+hysteria_dialgate_global_file() { echo "${HYSTERIA_TEST_RUN_DIR:-/var/run}/connectivity/state"; }
+
+# The rollup's reason, which connectivityd writes beside the rollup's state each
+# time it writes that: one bare token and a newline. While the rollup is
+# "unknown" it is a cannot-measure token only when every uplink that keeps the
+# rollup there cannot be measured, so the rollup needs the same test as a named
+# uplink and no look at the per-uplink files.
+hysteria_dialgate_global_reason_file() { echo "${HYSTERIA_TEST_RUN_DIR:-/var/run}/connectivity/reason"; }
+
+# The directory of per-uplink files, for the log line that lists the uplink
+# names connectivityd publishes.
+hysteria_dialgate_uplink_dir() { echo "${HYSTERIA_TEST_RUN_DIR:-/var/run}/connectivity/uplink"; }
+
+# Where the sweeper records its own pid, so that a second announcement does not
+# start a second one and so that removing the package can stop it.
+hysteria_dialgate_watchdog_pid() { echo "${HYSTERIA_TEST_RUN_DIR:-/var/run}/hysteria-dialgate.pid"; }
+
+# hysteria_dialgate_wait_file, the record of one protocol handler that is waiting
+# for a verdict before it dials, is named in hysteria2-ppp-common beside the hold
+# record's path: the handler's teardown removes it and does not source this file.
+
+# How the gate recognises its own processes. The three paths are functions so a
+# suite can point them at a scratch directory.
+hysteria_dialgate_conn_binary() { echo /usr/sbin/connectivityd; }
+hysteria_dialgate_conn_rcdir() { echo /etc/rc.d; }
+hysteria_dialgate_proc_dir() { echo /proc; }
+
+# How many ticks pass between two readings of the configuration by a handler
+# that is waiting, how many between two requests for a fresh probe, and the
+# three figures of the "is the daemon running" rule: the uptime second before
+# which the question is not asked, the seconds between two askings, and how many
+# consecutive askings must find no daemon.
+HYSTERIA_DIALGATE_REPLAN_TICKS=5
+HYSTERIA_DIALGATE_RECHECK_TICKS=20
+HYSTERIA_DIALGATE_BOOT_ALLOWANCE=120
+HYSTERIA_DIALGATE_LIVE_EVERY=15
+HYSTERIA_DIALGATE_LIVE_MISSES=4
+
+# Overridden by the suite, which has no syslog and no interest in one.
+hysteria_dialgate_log() {
+	logger -t hysteria -p "daemon.$1" "dialgate: $2"
+}
+
+# ---------------------------------------------------------------------------
+# What netifd and UCI say
+
+# The two netifd calls a hold makes, wrapped so the suite can drive them and so
+# "netifd is not answering" degrades in one place rather than eleven.
+#
+# Both return failure when the helper is absent, which is what happens on a
+# router where netifd-proto.sh could not be sourced. Failure here means the hold
+# is not applied, which is the fail-open direction.
+#
+# Both are for the front end's process and for no other. Each netifd helper
+# that sends a notification starts with json_init, which empties the JSON state
+# of the shell that calls it, and the protocol handler keeps the interface
+# configuration in that state from the start of a setup until ppp_generic_setup
+# has read it. The one notification the handler's wait sends is made in a
+# subshell for that reason: see hysteria_dialgate_wait.
+hysteria_dialgate_set_available() {
+	command -v proto_set_available >/dev/null 2>&1 || return 1
+	proto_set_available "$1" "$2"
+}
+
+# Purely so the operator is told why their interface is down, which is most of
+# what the gate is worth: netifd's own retry already spaces the attempts out, but
+# it cannot say that the reason is the state of a different interface.
+#
+# The record lasts until the interface comes up or until the next error replaces
+# it, because the protocol sets lasterror=1 and netifd keeps the last error of
+# such a protocol across a restart of the interface. It can therefore outlive the
+# hold by the seconds the dial takes, and nothing here withdraws it. lasterror=1
+# is already set in the protocol's init_config, so this needs no new
+# proto_config_add_* and therefore no netifd restart.
+hysteria_dialgate_notify_error() {
+	command -v proto_notify_error >/dev/null 2>&1 || return 1
+	proto_notify_error "$1" "$2"
+}
+
+# One ubus read per interface, because the three flags below are three fields of
+# one document and asking three times would be three forks and three chances to
+# see them disagree with each other.
+#
+# With a limit of three seconds. The ubus command waits thirty seconds for the
+# answer to a call when it is given no limit, this call is made with the gate's
+# lock held, and every other taker of that lock gives up after five tries a
+# second apart. A call that ran out of time fails like any other, and each
+# caller already leaves the interface as it stands on a failure.
+hysteria_dialgate_ifstatus() {
+	ubus -t 3 call "network.interface.$1" status 2>/dev/null
+}
+
+# One boolean field of a status document, as 1 or 0, or as nothing at all. The
+# empty string is a third answer and not a synonym for false: it means netifd
+# did not say, and every caller treats "did not say" as a reason to leave the
+# interface alone.
+_hysteria_dialgate_flag() {
+	local v
+	v=$(printf '%s' "$1" | jsonfilter -q -e "@.$2" 2>/dev/null)
+	case "$v" in
+	true) printf '1' ;;
+	false) printf '0' ;;
+	esac
+}
+
+# hysteria_dialgate_probe publishes what netifd currently thinks of one interface
+# in HY_DG_UP, HY_DG_PENDING, HY_DG_AUTOSTART and HY_DG_AVAILABLE, each 1, 0 or
+# empty, and fails when netifd has never heard of the interface at all.
+#
+# Globals rather than a printed document because a caller that had to re-parse
+# four flags out of a string is a caller that can get one of them wrong, and the
+# two that matter -- up and pending -- are each the difference between reading a
+# status page and killing something netifd is in the middle of.
+#
+# "pending" is netifd's own blobmsg for "iface->state == IFS_SETUP", which is
+# exactly "the setup script is running right now" and nothing else. It is the one
+# thing in this document that cannot be inferred from the other three.
+hysteria_dialgate_probe() {
+	local doc
+
+	HY_DG_UP=""
+	HY_DG_PENDING=""
+	HY_DG_AUTOSTART=""
+	HY_DG_AVAILABLE=""
+
+	doc=$(hysteria_dialgate_ifstatus "$1") || return 1
+	[ -n "$doc" ] || return 1
+
+	HY_DG_UP=$(_hysteria_dialgate_flag "$doc" up)
+	HY_DG_PENDING=$(_hysteria_dialgate_flag "$doc" pending)
+	HY_DG_AUTOSTART=$(_hysteria_dialgate_flag "$doc" autostart)
+	HY_DG_AVAILABLE=$(_hysteria_dialgate_flag "$doc" available)
+	return 0
+}
+
+# Whether one object is on the bus: 0 when ubus lists it, 1 when ubus answered
+# and does not list it, 2 when the question could not be asked at all.
+#
+# Three answers because the callers do opposite things with the last two. "Not
+# listed" is a fact about the object; "could not ask" is a fact about this
+# moment, and a caller that read it as absence would act on a busy ubusd as
+# though a daemon had gone. ubus reports a lookup that matched nothing with
+# status 4, UBUS_STATUS_NOT_FOUND.
+#
+# The command is given the same three-second limit as the status call. Every
+# status that is neither 0 nor 4 reads as "could not ask", so a command that
+# ran out of time is never read as an absence.
+hysteria_dialgate_ubus_has() {
+	local out rc
+
+	out=$(ubus -t 3 list "$1" 2>/dev/null)
+	rc=$?
+	if [ "$rc" = 0 ]; then
+		[ "$out" = "$1" ] && return 0
+		[ -z "$out" ] && return 1
+		return 2
+	fi
+	[ "$rc" = 4 ] && return 1
+	return 2
+}
+
+# The command line of one process with its separators turned into spaces, or
+# failure when there is no such process. This is what tells one of this
+# package's processes from an unrelated one that was given the same pid later.
+hysteria_dialgate_pid_cmdline() {
+	local file
+
+	case "$1" in
+	"" | *[!0-9]*) return 1 ;;
+	esac
+	file="$(hysteria_dialgate_proc_dir)/$1/cmdline"
+	[ -r "$file" ] || return 1
+	tr '\000' ' ' 2>/dev/null < "$file"
+}
+
+# Whether a pid is a running copy of the gate's front end, which is the only
+# program that takes the lock and the only one recorded as the sweeper. A pid
+# that is alive but belongs to something else is not one of ours: it was
+# recycled, and trusting it would leave the lock unbreakable or send a signal to
+# a process this package never started.
+hysteria_dialgate_pid_is_gate() {
+	local cmd
+
+	cmd=$(hysteria_dialgate_pid_cmdline "$1") || return 1
+	case "$cmd" in
+	*hysteria2-ppp-dialgate*) return 0 ;;
+	esac
+	return 1
+}
+
+# Whether a pid is the protocol handler running setup for one interface. netifd
+# starts it as "<script> hysteria setup <interface> <configuration>", so those
+# three words in that order are what a waiting handler looks like from outside.
+hysteria_dialgate_pid_is_handler() {
+	local cmd
+
+	cmd=$(hysteria_dialgate_pid_cmdline "$1") || return 1
+	case "$cmd" in
+	*"hysteria.sh hysteria setup $2 "*) return 0 ;;
+	esac
+	return 1
+}
+
+# UCI, loaded once per sweep rather than once per process: the gate can be armed
+# and disarmed while a hold is standing, and a sweeper that had cached the answer
+# at startup would go on holding an interface whose operator has just told it not
+# to. Reset and reloaded by hysteria_dialgate_sweep.
+#
+# The load has to happen in the caller's own shell, which is why the callers do
+# it explicitly rather than leaving it to the first reader. Every reader here is
+# used as "v=$(hysteria_dialgate_option ...)", which is a subshell, so a cache
+# filled by one of them dies with it, and a load left to the readers is one uci
+# fork per option read per interface per tick.
+_HYSTERIA_DIALGATE_UCI=0
+
+# Whether the sweeper has already said that it could not read the configuration.
+# Cleared by the first pass that can read it again. See hysteria_dialgate_sweep,
+# which is the only thing that touches it.
+_HYSTERIA_DIALGATE_UCI_SAID=0
+
+hysteria_dialgate_uci_load() {
+	[ "$_HYSTERIA_DIALGATE_UCI" = 1 ] && return 0
+	command -v config_load >/dev/null 2>&1 || return 1
+	config_load network || return 1
+	_HYSTERIA_DIALGATE_UCI=1
+	return 0
+}
+
+# Drops what the previous load left in this shell for every section it knew.
+#
+# A load replaces the section list and assigns every option it finds, and it
+# does not unset an option that has since been deleted from the file. In a shell
+# that loads once that cannot matter. The sweeper loads on every pass for as
+# long as it lives, so without this an operator who deletes "option
+# connectivity_gate" to go back to the default would go on being read as having
+# it set. Only the four names this file reads are dropped.
+hysteria_dialgate_uci_forget() {
+	local s
+
+	for s in $CONFIG_SECTIONS; do
+		case "$s" in
+		"" | *[!A-Za-z0-9_]*) continue ;;
+		esac
+		unset "CONFIG_${s}_connectivity_gate" "CONFIG_${s}_unnumbered" \
+			"CONFIG_${s}_proto" "CONFIG_${s}_TYPE"
+	done
+	_HYSTERIA_DIALGATE_UCI=0
+}
+
+hysteria_dialgate_option() {
+	local v=""
+	hysteria_dialgate_uci_load || return 1
+	config_get v "$1" "$2"
+	printf '%s' "$v"
+}
+
+# Whether a name that connectivity_gate gives can be an uplink at all. Three
+# places can make it one, asked in order of cost: connectivityd already
+# publishes a file for it, it is an interface section of the network
+# configuration (discovery names an uplink after its interface, and one that is
+# down or has no default route yet is still one that can appear), or it is an
+# "uplink" section of connectivityd's own configuration, whose name need not be
+# an interface name.
+#
+# A name that is none of the three will never have a verdict, and waiting for
+# it would be waiting for a typing error to come up.
+hysteria_dialgate_uplink_known() {
+	local name="$1" t=""
+
+	[ -f "$(hysteria_dialgate_uplink_file "$name")" ] && return 0
+
+	t=$(hysteria_dialgate_option "$name" TYPE)
+	[ "$t" = interface ] && return 0
+
+	command -v config_load >/dev/null 2>&1 || return 1
+	t=$( { config_load connectivity &&
+		config_get t "$name" TYPE &&
+		printf '%s' "$t"; } 2>/dev/null )
+	[ "$t" = uplink ]
+}
+
+# The uplink names connectivityd publishes at this moment, on one line, for a
+# log line that has to tell an operator what they could have written.
+hysteria_dialgate_uplink_names() {
+	local dir file names=""
+
+	dir=$(hysteria_dialgate_uplink_dir)
+	for file in "$dir"/*; do
+		[ -f "$file" ] || continue
+		names="$names${names:+ }${file#"$dir"/}"
+	done
+	printf '%s' "$names"
+}
+
+# Prints the name of one section when its protocol is hysteria and the name is a
+# valid one. The section name becomes /var/run/hysteria-<name>.dialgate and
+# reaches ubus as an object name. uci's own parser is stricter than the name
+# test, so the test is not expected to refuse anything; it is made because this
+# is where a name enters.
+_hysteria_dialgate_one_interface() {
+	local proto
+	config_get proto "$1" proto
+	[ "$proto" = hysteria ] || return 0
+	hysteria_status_valid_name "$1" || return 0
+	echo "$1"
+}
+
+# Every interface running this protocol, whether or not the gate is armed on it.
+# The sweeper needs the whole list and not just the armed ones -- see RULE 7 in
+# _hysteria_dialgate_sweep_one, which is about an interface with no gate file at
+# all.
+hysteria_dialgate_interfaces() {
+	hysteria_dialgate_uci_load || return 1
+	config_foreach _hysteria_dialgate_one_interface interface
+}
+
+# Whether ppp.sh will register a host dependency for this interface behind our
+# back. The same test ppp.sh applies -- a non-empty value, whatever it says.
+hysteria_dialgate_unnumbered() {
+	local v
+	v=$(hysteria_dialgate_option "$1" unnumbered)
+	[ -n "$v" ]
+}
+
+# ---------------------------------------------------------------------------
+# What connectivityd says
+
+# Whether this router has a connectivityd that is installed and permitted to
+# run.
+#
+# This is the first of the three "no verdict can ever come" rules and the only
+# one that is safe to ask in the first seconds of a boot: everything below holds
+# an interface down until an uplink has been confirmed working, so a router
+# where nothing can ever confirm anything must be told apart from one where the
+# answer has simply not arrived yet. The first must dial immediately. The second
+# must wait.
+#
+# THREE FACTS, none of which can block and none of which is about the daemon
+# having started:
+#
+#   /usr/sbin/connectivityd is executable -- the package is installed. That file
+#   is what the package manager removes, and since hysteria2-ppp depends on
+#   connectivityd the only way it goes missing is a forced removal, which is a
+#   deliberate act by an operator who is entitled to have their interfaces dial.
+#
+#   /etc/rc.d/S*connectivityd exists -- procd will start it. An operator who ran
+#   "/etc/init.d/connectivityd disable" has said the daemon is never to run, on
+#   this boot or any other, and waiting on it would be waiting forever. The
+#   glob is S* and names no slot, because the slot is the init script's to
+#   choose and an operator can renumber it: START=5 gives S5connectivityd and
+#   START=100 gives S100connectivityd. A renumbered daemon read as an absent one
+#   fails open, so the whole gate would switch itself off with nothing logged.
+#   An unmatched glob in a POSIX shell is left standing as its own text, so -e
+#   is what tells a start symlink from a file literally named S*connectivityd,
+#   and the loop stops at the first hit.
+#
+#   connectivity.globals.enabled is 1 -- the same instruction spelled in UCI,
+#   which is where connectivityd.init reads it before it decides whether to
+#   register a procd instance at all. Set to 0 the daemon exits at every boot
+#   having published nothing.
+#
+# NOT the ubus object and NOT /var/run/connectivity/instance, in this function.
+# netifd is rc.d slot 20 and connectivityd is slot 21, so at the instant of the
+# first interface setup neither exists on a perfectly healthy router whose
+# daemon is about to answer, and a check built on either would fail open in
+# exactly the window the gate exists for. Whether the daemon is in fact running
+# is a separate question with a separate clock: see
+# hysteria_dialgate_conn_stopped, which does not ask it until the boot is over.
+#
+# Any failure to make the check reads as absent, which is the fail-open
+# direction: an unreadable /etc/config/connectivity is not evidence that a daemon
+# is about to answer, and a gate that holds on the strength of a test it could
+# not run is a gate that holds for reasons nobody can inspect.
+hysteria_dialgate_connectivityd() {
+	local rc found=0 v
+
+	[ -x "$(hysteria_dialgate_conn_binary)" ] || return 1
+
+	for rc in "$(hysteria_dialgate_conn_rcdir)"/S*connectivityd; do
+		[ -e "$rc" ] && {
+			found=1
+			break
+		}
+	done
+	[ "$found" = 1 ] || return 1
+
+	v=$(hysteria_dialgate_conn_enabled)
+	[ "$v" = 1 ]
+}
+
+# connectivity.globals.enabled as 1 or 0, or nothing when it cannot be read.
+#
+# In a subshell, and that is not tidiness. Every other UCI read in this file
+# goes through hysteria_dialgate_uci_load, which keeps "network" loaded in the
+# caller's own shell so the readers do not fork uci one at a time -- and a load
+# rewrites the section list on every call without clearing the option variables
+# underneath it. In the caller's shell that is two failures at once:
+# config_foreach would then walk connectivity's sections looking for interfaces,
+# and /etc/config/network has a section literally named "globals" whose options
+# would sit alongside this one's. Callers take this in a command substitution,
+# and the parentheses below keep it in a subshell even when they do not.
+#
+# A load that fails -- no /etc/config/connectivity at all -- prints nothing,
+# which the caller reads as absent. That is the fail-open direction and it is
+# the right one: a package whose configuration is not there is not a package
+# about to answer a question.
+hysteria_dialgate_conn_enabled() {
+	command -v config_load >/dev/null 2>&1 || return 1
+	( config_load connectivity &&
+		config_get_bool v globals enabled 1 &&
+		printf '%s' "$v" ) 2>/dev/null
+}
+
+# One field out of an uplink state file.
+#
+# Read with sed rather than with _hysteria_read_kv, and that is not a style
+# choice: connectivityd writes these as key='value' for a shell to source, and
+# _hysteria_read_kv assigns the raw text after the "=" without removing quotes,
+# so a shell-quoted 'portal' would come back with its apostrophes attached and
+# match nothing. Sourcing the file is what the format is actually for and is
+# exactly what must not happen here -- portal_host is a string chosen by whatever
+# is intercepting the connection.
+_hysteria_dialgate_field() {
+	local file="$1" key="$2"
+	[ -r "$file" ] || return 1
+	sed -n "s/^$key='\{0,1\}\([^']*\)'\{0,1\}\$/\1/p" "$file" 2>/dev/null | head -1
+}
+
+# The uptime second at which this uplink entered the state it is in. Recorded
+# with a hold so that a status page can say how long the interface has been
+# waiting on it; nothing decides anything from this figure.
+hysteria_dialgate_uplink_since() {
+	local v
+	v=$(_hysteria_dialgate_field "$(hysteria_dialgate_uplink_file "$1")" since) || return 1
+	case "$v" in
+	"" | *[!0-9]*) return 1 ;;
+	esac
+	printf '%s' "$v"
+}
+
+hysteria_dialgate_uplink_state() {
+	local v
+	v=$(_hysteria_dialgate_field "$(hysteria_dialgate_uplink_file "$1")" state) || return 1
+	case "$v" in
+	"" | *[!a-z]*) return 1 ;;
+	esac
+	printf '%s' "$v"
+}
+
+# The rollup's state word, or failure when connectivityd has published none that
+# can be read as a word.
+#
+# 2>/dev/null stands before the redirect it guards, for the reason
+# hysteria_status_device_stat records: a failing redirect is reported against
+# the stderr in force when it is processed, and the file can go between the -r
+# test and the read.
+hysteria_dialgate_global_state() {
+	local v file
+	file=$(hysteria_dialgate_global_file)
+	[ -r "$file" ] || return 1
+	read -r v 2>/dev/null < "$file" || return 1
+	case "$v" in
+	"" | *[!a-z]*) return 1 ;;
+	esac
+	printf '%s' "$v"
+}
+
+# The rollup's reason token, or failure when connectivityd has published none
+# that can be read as a token.
+hysteria_dialgate_global_reason() {
+	local v file
+	file=$(hysteria_dialgate_global_reason_file)
+	[ -r "$file" ] || return 1
+	read -r v 2>/dev/null < "$file" || return 1
+	case "$v" in
+	"" | *[!a-z0-9_]*) return 1 ;;
+	esac
+	printf '%s' "$v"
+}
+
+# The state and the reason of one uplink file, in HY_DG_UL_STATE and
+# HY_DG_UL_REASON, read with the shell's own "read" so that it costs no process.
+# Each is left empty when the file does not carry a usable value, and the
+# function fails when the file cannot be read at all.
+hysteria_dialgate_uplink_read() {
+	local file="$1" line v
+
+	HY_DG_UL_STATE=""
+	HY_DG_UL_REASON=""
+	[ -r "$file" ] || return 1
+	while IFS= read -r line; do
+		case "$line" in
+		state=*) v=${line#state=} ;;
+		reason=*) v=${line#reason=} ;;
+		*) continue ;;
+		esac
+		v=${v#\'}
+		v=${v%\'}
+		case "$line" in
+		state=*)
+			case "$v" in
+			"" | *[!a-z]*) ;;
+			*) HY_DG_UL_STATE="$v" ;;
+			esac
+			;;
+		reason=*)
+			case "$v" in
+			"" | *[!a-z0-9_]*) ;;
+			*) HY_DG_UL_REASON="$v" ;;
+			esac
+			;;
+		esac
+	done 2>/dev/null < "$file" || return 1
+	return 0
+}
+
+# Whether a reason token says that connectivityd cannot measure, as opposed to
+# having measured and learned something or being about to measure.
+#
+# THE LIST, and the only copy of it in this package. It is connectivityd's own
+# list, token for token: its hotplug contract publishes these with the state
+# "unknown" and with no other state, and every other reason beside "unknown"
+# means that a measurement is still to come. A token that is not written here is
+# not a cannot-measure token, whatever it looks like: probe_failed is a result
+# from the wire, and a token a later connectivityd adds is one this version has
+# not been told the meaning of, so the gate goes on waiting for it.
+hysteria_dialgate_reason_cannot_probe() {
+	case "$1" in
+	curl_missing | bind_failed | no_probe | no_status) return 0 ;;
+	probe_unsupported | probe_broken | probe_url_malformed) return 0 ;;
+	probe_write_failed | probe_read_failed | probe_no_memory | probe_stalled) return 0 ;;
+	esac
+	return 1
+}
+
+# Whether connectivityd is running and has said that it cannot measure what
+# governs this interface: a named uplink, or the rollup over every uplink.
+#
+# The state must be "unknown" AND the reason must be one of the cannot-measure
+# tokens. "unknown" alone is what an uplink reads before its first probe and
+# after every interface event, with a reason such as startup or interface_up,
+# and that is a verdict on its way rather than one that cannot come.
+#
+# A named uplink has both in its own file. The rollup has them in two files, the
+# state and the reason beside it, and the test is the same one: connectivityd
+# gives the rollup a cannot-measure reason only while every uplink that keeps it
+# at "unknown" cannot be measured, and gives it "no_uplink" when there is no
+# uplink at all, which is a WAN that may yet appear and is waited for. When its
+# configuration leaves it nothing that it can ever probe, the rollup's reason is
+# "no_probe", which is in the list.
+#
+# A line that an uplink file does not carry reads as a value that is not known:
+# connectivityd leaves a key out when it has no value for it. With no reason
+# line the reason is empty, which is no cannot-measure token.
+hysteria_dialgate_cannot_measure() {
+	local uplink="$1" reason
+
+	if [ -n "$uplink" ]; then
+		hysteria_status_valid_name "$uplink" || return 1
+		hysteria_dialgate_uplink_read "$(hysteria_dialgate_uplink_file "$uplink")" || return 1
+		[ "$HY_DG_UL_STATE" = unknown ] || return 1
+		hysteria_dialgate_reason_cannot_probe "$HY_DG_UL_REASON"
+		return
+	fi
+
+	[ "$(hysteria_dialgate_global_state)" = unknown ] || return 1
+	reason=$(hysteria_dialgate_global_reason) || return 1
+	hysteria_dialgate_reason_cannot_probe "$reason"
+}
+
+# When the next "is the daemon running" question is due, as an uptime second,
+# and how many consecutive askings have found no daemon. Kept in the shell that
+# asks: the handler's wait and the sweeper are each one long-lived shell, and
+# hysteria_dialgate_conn_stopped must therefore never be called in a command
+# substitution, which would lose both.
+_HYSTERIA_DIALGATE_LIVE_DUE=""
+_HYSTERIA_DIALGATE_LIVE_MISSED=0
+
+# Whether connectivityd, installed and enabled, is nevertheless not running:
+# stopped by hand, or exiting at every start.
+#
+# The sign of life is its ubus object, "connectivity". Not
+# /var/run/connectivity/instance: the daemon writes that file before it
+# connects to ubus, so a daemon that exits at every start writes it every time.
+#
+# Three guards keep this from firing on a healthy router. It is not asked before
+# HYSTERIA_DIALGATE_BOOT_ALLOWANCE seconds of uptime, because the daemon starts
+# after netifd and the object is not there in the first seconds of every boot.
+# It is asked at most once in HYSTERIA_DIALGATE_LIVE_EVERY seconds, so a caller
+# on a three-second tick does not fork ubus on every one. And one absence proves
+# nothing -- a reload stops the daemon and starts it again -- so the answer is
+# yes only after HYSTERIA_DIALGATE_LIVE_MISSES consecutive askings found no
+# object. An asking that could not be made counts as neither.
+#
+# An uptime that cannot be read leaves the allowance unmeasurable, and the rule
+# then does not apply.
+hysteria_dialgate_conn_stopped() {
+	local now
+
+	now=$(hysteria_uptime) || return 1
+	case "$now" in
+	"" | *[!0-9]*) return 1 ;;
+	esac
+	[ "$now" -ge "$HYSTERIA_DIALGATE_BOOT_ALLOWANCE" ] || return 1
+
+	if [ -z "$_HYSTERIA_DIALGATE_LIVE_DUE" ] || [ "$now" -ge "$_HYSTERIA_DIALGATE_LIVE_DUE" ]; then
+		_HYSTERIA_DIALGATE_LIVE_DUE=$((now + HYSTERIA_DIALGATE_LIVE_EVERY))
+		hysteria_dialgate_ubus_has connectivity
+		case "$?" in
+		0) _HYSTERIA_DIALGATE_LIVE_MISSED=0 ;;
+		1) _HYSTERIA_DIALGATE_LIVE_MISSED=$((_HYSTERIA_DIALGATE_LIVE_MISSED + 1)) ;;
+		esac
+	fi
+
+	[ "$_HYSTERIA_DIALGATE_LIVE_MISSED" -ge "$HYSTERIA_DIALGATE_LIVE_MISSES" ]
+}
+
+# hysteria_dialgate_no_verdict answers whether no verdict can ever come for what
+# governs one interface -- a named uplink, or nothing for the rollup -- and
+# names the rule in HY_DG_RULE: absent, not_running or cannot_measure.
+#
+# This is the one place the question is asked. The handler's wait and the
+# sweeper both call it, so the two mechanisms cannot disagree about when a hold
+# has nothing left to wait for. It must be called in the caller's own shell and
+# never in a command substitution: see _HYSTERIA_DIALGATE_LIVE_DUE.
+#
+# The order is cheapest and safest first. The three facts on disk are true or
+# false from the first second of a boot; the other two rules need a daemon that
+# has had time to start.
+hysteria_dialgate_no_verdict() {
+	HY_DG_RULE=""
+
+	if ! hysteria_dialgate_connectivityd; then
+		HY_DG_RULE=absent
+		return 0
+	fi
+	if hysteria_dialgate_conn_stopped; then
+		HY_DG_RULE=not_running
+		return 0
+	fi
+	if hysteria_dialgate_cannot_measure "$1"; then
+		HY_DG_RULE=cannot_measure
+		return 0
+	fi
+	return 1
+}
+
+# The rule hysteria_dialgate_no_verdict named, as the clause of a log line.
+hysteria_dialgate_rule_text() {
+	case "$1" in
+	absent) printf '%s' "connectivityd is not installed or not enabled" ;;
+	not_running) printf '%s' "connectivityd is enabled but is not running" ;;
+	cannot_measure) printf '%s' "connectivityd reports that it cannot probe ${2:-any uplink}" ;;
+	esac
+}
+
+# Asks connectivityd to probe now instead of at the end of its back-off: one
+# uplink when a name is given, every uplink otherwise. The method takes
+# {"uplink":"<name>"} or an empty object.
+#
+# The answer is not read and a failure is not reported. The daemon may not be
+# on the bus yet, may refuse because it was asked a moment ago, or may already
+# be probing, and in every case the caller goes on waiting exactly as it would
+# have. The call is made in the background with a two-second limit, so that a
+# daemon that has stopped answering cannot stop the caller with it: the caller
+# is a setup script that netifd may signal at any moment, and a shell runs a
+# trap only when its foreground command has returned.
+hysteria_dialgate_recheck() {
+	local args='{}'
+
+	if [ -n "$1" ]; then
+		hysteria_status_valid_name "$1" || return 0
+		args="{\"uplink\":\"$1\"}"
+	fi
+	ubus -t 2 call connectivity recheck "$args" >/dev/null 2>&1 </dev/null &
+	return 0
+}
+
+# Which uplink's verdict governs one interface, as a name -- or nothing at all,
+# meaning the any-uplink rollup.
+#
+# The vocabulary lives here and only here, because two copies of it would drift
+# and the drift would be silent: an interface gated on "auto" in one reader and
+# on an uplink literally named "auto" in another looks the same from outside.
+#
+# Failure is reserved for a value that cannot be an uplink name at all, which is
+# a configuration error rather than a setting, and the callers fail open on it.
+hysteria_dialgate_gate_uplink() {
+	local v
+
+	v=$(hysteria_dialgate_option "$1" connectivity_gate) || return 1
+
+	case "$v" in
+	"" | 0 | no | off | false | disabled | 1 | yes | on | true | auto) return 0 ;;
+	esac
+
+	hysteria_status_valid_name "$v" || return 1
+	printf '%s' "$v"
+}
+
+# The verdict for an uplink that has already been resolved to a name, or nothing
+# at all for the any-uplink rollup.
+#
+# It takes the resolved name and reads no configuration, because the protocol
+# handler's own wait resolves the name every few ticks rather than on each one,
+# and must not fork uci on every tick to ask a question whose answer rarely
+# changes. The rollup is the honest question for the any-uplink form: it is
+# any-ok-wins across uplinks, so it reports something less than full only when
+# no uplink on the router has better.
+hysteria_dialgate_verdict() {
+	[ -n "$1" ] || {
+		hysteria_dialgate_global_state
+		return
+	}
+	hysteria_status_valid_name "$1" || return 1
+	hysteria_dialgate_uplink_state "$1"
+}
+
+# ---------------------------------------------------------------------------
+# The gate's own files
+
+# Written to a temporary name and renamed, for the reason hysteria_state_write
+# gives: a reader arriving between the truncate and the write of "> file" sees an
+# empty file. Here that is a hold whose uplink nobody can name -- the status page
+# reports an interface waiting on nothing, and the sweeper reconciles it against
+# whichever uplink the configuration points at now rather than the one the hold
+# was actually taken for.
+#
+# 2>/dev/null stands before the redirect to the temporary name and not after
+# it: a trailing one does not suppress the shell's own "cannot create". The
+# same note is in hysteria-ppp-common.
+_hysteria_dialgate_write() {
+	local file="$1" tmp
+	shift
+
+	tmp="$file.$$"
+	rm -f "$tmp"
+	{
+		while [ "$#" -gt 0 ]; do
+			printf '%s\n' "$1"
+			shift
+		done
+	} 2>/dev/null > "$tmp" || {
+		rm -f "$tmp"
+		return 1
+	}
+	mv -f "$tmp" "$file" 2>/dev/null || {
+		rm -f "$tmp"
+		return 1
+	}
+	return 0
+}
+
+# Every interface with a hold recorded, found by globbing rather than by asking
+# UCI: a hold has to be liftable after its interface has been deleted from the
+# configuration, and that is precisely when UCI will not list it.
+hysteria_dialgate_held() {
+	local dir file name
+
+	dir=$(hysteria_dialgate_dir)
+	for file in "$dir"/hysteria-*.dialgate; do
+		[ -f "$file" ] || continue
+		name=${file#"$dir"/hysteria-}
+		name=${name%.dialgate}
+		hysteria_status_valid_name "$name" || continue
+		echo "$name"
+	done
+}
+
+# Where the gate's front end is installed, for the one caller outside it.
+hysteria_dialgate_frontend() { echo /usr/libexec/hysteria2-ppp-dialgate; }
+
+# Asks the front end to start the sweeper when a hold is recorded and none is
+# running. For the protocol handler, at the start of a setup: the sweeper is
+# otherwise restarted only by a connectivity announcement, and a daemon that is
+# stopped makes none.
+#
+# Nothing is started on a router that holds nothing -- the test is a glob --
+# and the front end runs in the background, because it takes the gate's lock
+# and the caller is a setup script netifd is waiting for.
+hysteria_dialgate_ensure_sweeper() {
+	local bin
+
+	[ -n "$(hysteria_dialgate_held)" ] || return 0
+	bin=$(hysteria_dialgate_frontend)
+	[ -x "$bin" ] || return 0
+	"$bin" ensure >/dev/null 2>&1 </dev/null &
+	return 0
+}
+
+# ---------------------------------------------------------------------------
+# The lock
+#
+# symlink(2) is the primitive, for the same reason hysteria_claim_slot uses it:
+# atomic, no flock, works on every filesystem the router has, and the target of
+# the link publishes the owner's pid in the same step that takes the lock.
+#
+# What has to be serialised is the PAIR of writes -- the gate file and netifd's
+# flag -- and the interleaving that costs an interface is close(A) writing the
+# gate file, open(B) removing it, close(A) then clearing available. That leaves an
+# interface held down with no gate file, which no sweep would ever release,
+# because the sweep is started and kept alive by that same file.
+#
+# The pid inside is what lets a lock left behind by a process that was killed be
+# broken rather than wedging the gate shut forever -- with nothing on the router
+# able to release a standing hold, and no way to tell that from the gate simply
+# doing its job. The owner counts as alive only while that pid is still a copy
+# of the gate's front end: a pid the kernel has since given to something else is
+# a dead owner, however long that other process lives.
+
+# Takes the guard under which a dead owner's lock is removed, and fails when
+# another process holds it.
+#
+# The guard is a symlink to the taker's pid, the same shape as the lock it
+# protects, so that a guard left by a process killed between taking it and
+# removing it can be recognised and broken. One that could not be recognised
+# would make every stale lock unbreakable from then on.
+#
+# A stale guard is moved aside rather than removed in place. rename(2) moves
+# one link exactly once, so of two processes that both saw the same dead owner
+# only one gets it; the other finds nothing to move and fails. What was moved
+# is read again before it is discarded, and put back under its owner's name
+# when it turns out to be a guard somebody took in between.
+#
+# Anything at that path that is not a symlink is debris and is cleared first,
+# for the reason the lock itself gives: "ln -s" into an existing directory
+# succeeds without taking anything.
+hysteria_dialgate_reap_enter() {
+	local reap="$1" owner aside moved
+
+	if [ -e "$reap" ] && [ ! -L "$reap" ]; then
+		rm -rf "$reap" 2>/dev/null
+	fi
+	ln -s "$$" "$reap" 2>/dev/null && return 0
+
+	owner=$(readlink "$reap" 2>/dev/null)
+	[ -n "$owner" ] || return 1
+	hysteria_dialgate_pid_is_gate "$owner" && return 1
+
+	aside="$reap.$$"
+	rm -rf "$aside" 2>/dev/null
+	mv "$reap" "$aside" 2>/dev/null || return 1
+	moved=$(readlink "$aside" 2>/dev/null)
+	rm -f "$aside"
+	if [ "$moved" != "$owner" ]; then
+		[ -n "$moved" ] && ln -s "$moved" "$reap" 2>/dev/null
+		return 1
+	fi
+	ln -s "$$" "$reap" 2>/dev/null
+}
+
+# Gives the guard back, and only when it is still this process's.
+hysteria_dialgate_reap_leave() {
+	[ "$(readlink "$1" 2>/dev/null)" = "$$" ] || return 0
+	rm -f "$1"
+	return 0
+}
+
+# Takes the lock, trying five times a second apart, and fails when a live gate
+# process holds it for all of them. What the lock serialises, and the
+# interleaving that costs an interface without it, is at the head of this
+# section.
+#
+# The lock is one symlink whose target is the owner's pid, so there is no state
+# between taken and free: either the link exists with a pid in it or it does
+# not exist at all.
+#
+# Anything at that path that is not a symlink is cleared first. "ln -s target
+# dir" does not fail when the destination is a directory -- it creates the link
+# inside it -- so an acquire against a directory would return success having
+# taken no lock, and two callers would both proceed. -e is false for a dangling
+# symlink, which is what a live lock looks like, so a real lock never reaches
+# the rm.
+#
+# A lock whose target is this process's own pid is taken as it stands. No
+# caller asks for the lock while it holds it, so such a link was left by an
+# earlier process that had this pid, and it would otherwise read as a live gate
+# process for as long as this one lives, to this process and to every other.
+#
+# A lock that reads empty was released between the attempt and the read, and is
+# simply tried again. A lock whose owner is not a live gate process is removed
+# under the guard of hysteria_dialgate_reap_enter, with the owner read again
+# inside it: two processes that both saw the dead owner would otherwise
+# interleave as rm(A), ln(A) wins, rm(B) destroys A's live lock.
+#
+# Breaking a stale lock does not consume a try, because the last try would
+# otherwise spend itself on the removal and report a refusal over a lock it had
+# just freed. It is bounded by a count of its own, two, so that something
+# recreating a stale lock as fast as this breaks it cannot keep the loop here.
+hysteria_dialgate_lock_acquire() {
+	local lock owner tries=0 breaks=0
+
+	lock=$(hysteria_dialgate_lock)
+	while [ "$tries" -lt 5 ]; do
+		tries=$((tries + 1))
+
+		if [ -e "$lock" ] && [ ! -L "$lock" ]; then
+			hysteria_dialgate_log warn \
+				"clearing something that is not a lock at $lock"
+			rm -rf "$lock" 2>/dev/null
+		fi
+
+		ln -s "$$" "$lock" 2>/dev/null && return 0
+
+		owner=$(readlink "$lock" 2>/dev/null)
+		[ "$owner" = "$$" ] && return 0
+
+		if [ -z "$owner" ]; then
+			ln -s "$$" "$lock" 2>/dev/null && return 0
+		elif ! hysteria_dialgate_pid_is_gate "$owner"; then
+			if hysteria_dialgate_reap_enter "$lock.reap"; then
+				owner=$(readlink "$lock" 2>/dev/null)
+				if [ -z "$owner" ] || ! hysteria_dialgate_pid_is_gate "$owner"; then
+					rm -f "$lock"
+					if ln -s "$$" "$lock" 2>/dev/null; then
+						hysteria_dialgate_reap_leave "$lock.reap"
+						return 0
+					fi
+				fi
+				hysteria_dialgate_reap_leave "$lock.reap"
+			fi
+
+			if [ "$breaks" -lt 2 ]; then
+				breaks=$((breaks + 1))
+				tries=$((tries - 1))
+			fi
+			continue
+		fi
+
+		sleep 1
+	done
+	return 1
+}
+
+# Gives the lock back, and only when it is still this process's. A lock broken
+# out from under a process that was stopped belongs to whoever broke it, and
+# removing it would evict them -- the same reasoning as hysteria_release_slot's
+# readlink test.
+hysteria_dialgate_lock_release() {
+	local lock
+
+	lock=$(hysteria_dialgate_lock)
+	[ "$(readlink "$lock" 2>/dev/null)" = "$$" ] || return 0
+	rm -f "$lock"
+	return 0
+}
+
+# ---------------------------------------------------------------------------
+# The decisions
+
+# hysteria_dialgate_wanted answers whether the operator armed the gate on this
+# interface, and -- when an uplink is named -- whether it is armed for that one.
+#
+# The value of connectivity_gate is the name of the uplink whose verdict gates
+# this interface, because nothing here can work that out and guessing is the
+# failure the whole file is written to avoid: a router with two WANs would
+# otherwise hold a tunnel built on one of them because the other is behind a
+# captive portal. "1", "yes", "on", "true" and "auto" mean the rollup over every
+# uplink, which is the right answer on a single-WAN router and is what an
+# operator who ticks a box means by it: the interface waits only while no uplink
+# on the router is confirmed working. With such a value, or with none, this
+# function accepts whichever uplink is named to it.
+#
+# UNSET IS ON. hysteria2-ppp depends on connectivityd, so an operator who
+# installs both and configures neither has a measurement available, and dialling
+# into a network nobody has looked at is what they asked not to do.
+#
+# "0", "no", "off", "false" and "disabled" are the escape hatch, and they are the
+# only spellings that turn the whole thing off. It is read before anything else
+# in the wait and in every decision below, so an operator who sets it never has
+# to know how any of the rest of this works -- and since a hold lasts until the
+# uplink is confirmed working, this is the setting to reach for on a router where
+# nothing is ever going to confirm it.
+hysteria_dialgate_wanted() {
+	local config="$1" uplink="$2" v
+
+	v=$(hysteria_dialgate_option "$config" connectivity_gate) || return 1
+
+	case "$v" in
+	0 | no | off | false | disabled) return 1 ;;
+	"" | 1 | yes | on | true | auto) return 0 ;;
+	esac
+
+	[ -z "$uplink" ] || [ "$v" = "$uplink" ]
+}
+
+# The "since" figure a hold record carries for what governs it: the uptime
+# second at which a named uplink entered its state, and nothing where
+# connectivityd publishes no such figure -- before the uplink's first file
+# exists, and always for the rollup. The record then carries "since=" with no
+# value, and a reader must take that as "not known" rather than as a number.
+_hysteria_dialgate_since_of() {
+	[ -n "$1" ] || return 0
+	hysteria_dialgate_uplink_since "$1"
+	return 0
+}
+
+# hysteria_dialgate_close holds one interface down, or prints a token saying why
+# it would not and fails. The caller is expected to be holding the lock.
+#
+# Each refusal is a rule, and each rule names the outage it prevents. They are
+# applied in this order, and each prints the token that follows its name:
+#
+#   RULE 1. WHAT COUNTS AS CONFIRMATION, and only "full" does: "confirmed". An
+#   interface is held until the uplink under it has been measured and found to
+#   work, so every state except "full" is a reason to wait: portal because
+#   somebody has to log in, limited because the probes did not come back, none
+#   because the uplink has no route, unknown because nobody has looked, and a
+#   word this version does not know because a verdict that cannot be read is
+#   not one that can be acted on. There is no second arm and no deadline on any
+#   of them. Dialling is a QUIC handshake over the WAN the verdict describes,
+#   so a WAN that is anything short of confirmed working is one the dial cannot
+#   succeed over, and waiting a while first does not change that. The hold ends
+#   when the uplink reports full, and nothing about the passage of time ends
+#   it.
+#
+#   RULE 2. ABSENT MEANS DIAL: "no_connectivityd". "No verdict" is a reason to
+#   wait only where a verdict is coming. On a router with no connectivityd
+#   nothing ever arrives, and every state this holds on -- including the empty
+#   string the readers give back when there are no files at all -- would hold
+#   an interface down for good for a daemon that is not installed. See
+#   hysteria_dialgate_connectivityd for what "absent" is tested against and
+#   what it is deliberately not tested against.
+#
+#   THE NAMES AND THE SETTING: "invalid_interface", "invalid_uplink",
+#   "not_wanted" and "invalid_gate". The uplink name arrives in a hotplug
+#   environment variable and is joined to a path, so it is checked here, where
+#   it enters this file. The governing verdict follows, as described below.
+#
+#   ALREADY HELD: "held", with success, and the record is left as it stands.
+#   "at" is when the interface stopped dialling. A repeat announcement, which
+#   for a portal arrives every thirty seconds, must not rewrite it: one
+#   decision would become a rolling one, and the status page would say that a
+#   hold of long standing had just been taken.
+#
+#   NO STATUS FROM NETIFD: "unknown_interface".
+#
+#   RULE 3. NEVER AN INTERFACE NETIFD IS SETTING UP RIGHT NOW: "setting_up".
+#   proto_set_available(false) reaches netifd as interface_set_available, which
+#   is __interface_set_down with force. From IFS_SETUP that takes the
+#   S_SETUP_ABORT path: netifd SIGTERMs the setup script where it stands and
+#   SIGKILLs it a second later. The handler's own wait is a setup script, so a
+#   hold taken on a verdict announced while it waits kills the very thing that
+#   is already doing this job, and the operator is left with "interface /
+#   NO_DEVICE", the last error netifd adds on the way back down on an interface
+#   declared no_device, in place of the gate's reason. Nothing is lost by
+#   refusing: the handler waits on the same state files this function reads, on
+#   the same tick, for the same verdict, and it can act on them without tearing
+#   anything down.
+#
+#   RULE 4. NEVER AN INTERFACE THAT IS ALREADY UP: "up".
+#   interface_set_available(false) is __interface_set_down(force): it tears
+#   down a carrying session and flushes its addresses. A probe failing over the
+#   native WAN while the tunnel is healthy must not be able to touch the
+#   tunnel, and this is the rule that stops a status daemon from becoming the
+#   outage.
+#
+#   RULE 5. ONLY AN INTERFACE THE OPERATOR HAS LEFT ON AUTO: "no_autostart". One
+#   taken down by hand stays down, and lifting a hold must never be what starts
+#   it -- which is what proto_set_available(true) does, since it calls
+#   interface_set_up() and that honours autostart. Holding an interface that is
+#   not going to start also achieves nothing except a status line claiming the
+#   uplink is the reason.
+#
+#   RULE 6. NEVER AN INTERFACE CARRYING "option unnumbered": "unnumbered".
+#   ppp.sh registers a host dependency for one, and
+#   proto_ext_check_dependencies() calls interface_set_available() from the
+#   result, so netifd becomes a second writer on the same flag, and the two
+#   writers would take turns undoing each other with no way for either to tell.
+#
+# THE RECORD is written before the flag is cleared: "write_failed" when it
+# cannot be written, and "netifd_refused", with the record removed again, when
+# netifd does not take the flag. The order is the other half of RULE 7 in
+# _hysteria_dialgate_sweep_one: available=false with no gate file is the state
+# nothing can undo, because the sweeper that would undo it is started and kept
+# alive by the file.
+#
+# The record's "since" is when the uplink entered the state being waited on,
+# for whoever reads the gate file. Nothing here decides anything from it, which
+# is why an unreadable one costs a field and not the hold. It is empty where
+# connectivityd has published no usable figure, which is the ordinary case at
+# boot -- the uplink file does not exist yet -- and the only case for the
+# rollup, which carries no such figure at all. Its "at" is seconds against
+# /proc/uptime, as everywhere else in this package: the wall clock is 1970
+# until NTP lands and then jumps five decades in one step, and the moment it
+# does is the moment the WAN has just come up.
+#
+# The hold is taken for what GOVERNS the interface, which is not always the
+# uplink that announced. When connectivity_gate names an uplink the two are the
+# same, because hysteria_dialgate_wanted has already refused every other
+# announcement. When it names none the rollup governs: the announcement only
+# says that one uplink is short of "full", and on a router with two WANs the
+# other may be carrying traffic. So the rollup is read here, a rollup of "full"
+# refuses the hold with "confirmed", and the record is written with an empty
+# uplink -- which is how every later reader knows to ask the rollup again
+# rather than the uplink that happened to announce. This is the same question
+# the protocol handler's wait asks, so the two cannot hold differently.
+#
+# A daemon that says it cannot probe what governs the interface refuses the hold
+# too, with "cannot_measure": the sweeper would release such a hold on its next
+# pass, and a hold taken to be dropped is an interface restarted for nothing.
+hysteria_dialgate_close() {
+	local config="$1" uplink="$2" state="$3"
+	local file since gov
+
+	if [ "$state" = full ]; then
+		echo confirmed
+		return 1
+	fi
+
+	if ! hysteria_dialgate_connectivityd; then
+		echo no_connectivityd
+		return 1
+	fi
+
+	hysteria_status_valid_name "$config" || {
+		echo invalid_interface
+		return 1
+	}
+	hysteria_status_valid_name "$uplink" || {
+		echo invalid_uplink
+		return 1
+	}
+
+	hysteria_dialgate_wanted "$config" "$uplink" || {
+		echo not_wanted
+		return 1
+	}
+
+	gov=$(hysteria_dialgate_gate_uplink "$config") || {
+		echo invalid_gate
+		return 1
+	}
+	if [ -z "$gov" ] && [ "$(hysteria_dialgate_global_state)" = full ]; then
+		echo confirmed
+		return 1
+	fi
+	if hysteria_dialgate_cannot_measure "$gov"; then
+		echo cannot_measure
+		return 1
+	fi
+
+	file=$(hysteria_dialgate_file "$config")
+	if [ -f "$file" ]; then
+		echo held
+		return 0
+	fi
+
+	hysteria_dialgate_probe "$config" || {
+		echo unknown_interface
+		return 1
+	}
+
+	if [ "$HY_DG_PENDING" = 1 ]; then
+		echo setting_up
+		return 1
+	fi
+
+	if [ "$HY_DG_UP" = 1 ]; then
+		echo up
+		return 1
+	fi
+
+	[ "$HY_DG_AUTOSTART" = 1 ] || {
+		echo no_autostart
+		return 1
+	}
+
+	if hysteria_dialgate_unnumbered "$config"; then
+		echo unnumbered
+		return 1
+	fi
+
+	since=$(_hysteria_dialgate_since_of "$gov")
+
+	_hysteria_dialgate_write "$file" \
+		"uplink=$gov" \
+		"since=$since" \
+		"at=$(hysteria_uptime)" || {
+		echo write_failed
+		return 1
+	}
+
+	if ! hysteria_dialgate_set_available "$config" 0; then
+		rm -f "$file"
+		echo netifd_refused
+		return 1
+	fi
+
+	hysteria_dialgate_notify_error "$config" CONNECTIVITY_WAIT
+	return 0
+}
+
+# hysteria_dialgate_open lifts a hold. The caller is expected to be holding the
+# lock.
+#
+# The flag first and the file second, which is the opposite of close's order and
+# for the same reason: the unrecoverable state is available=false with no gate
+# file. Interrupted here, what is left is a gate file over an interface that is
+# already available, which the next sweep notices and drops.
+#
+# With nothing recorded and netifd not holding the interface, nothing is said to
+# netifd at all. This is the path the package's own prerm and an operator's
+# "open everything" take over every interface on the router, and a notify_proto
+# per interface per invocation would be noise in the log of a router that holds
+# nothing.
+hysteria_dialgate_open() {
+	local config="$1" file
+
+	hysteria_status_valid_name "$config" || return 1
+	file=$(hysteria_dialgate_file "$config")
+
+	if [ ! -f "$file" ]; then
+		hysteria_dialgate_probe "$config" || return 0
+		[ "$HY_DG_AVAILABLE" = 0 ] || return 0
+	fi
+
+	hysteria_dialgate_set_available "$config" 1 || return 1
+	rm -f "$file"
+	return 0
+}
+
+# ---------------------------------------------------------------------------
+# The one decision the sweeper cannot make
+
+# hysteria_dialgate_setup_plan answers "must this interface wait before it dials,
+# and on which uplink" for a protocol handler that is in the middle of its own
+# setup. It prints the uplink's name -- or nothing at all, meaning the any-uplink
+# rollup -- and fails when there is nothing to wait for.
+#
+# The name is empty on the ordinary path, so the CALLER MUST NOT read an empty
+# line as "nothing to wait for". Only the exit status says that: 0 is "wait,
+# and this is what governs", 1 is "there is nothing to wait for", and 2 is "the
+# network configuration could not be read". A caller that has not started
+# waiting treats 2 like 1, because a test that could not be run is never a
+# hold. A caller that is already waiting treats 2 as no answer and asks again,
+# because one unreadable moment -- a commit in progress is enough -- is not an
+# instruction to stop.
+#
+# WHY THERE IS A SECOND ENTRY POINT AT ALL. Everything else in this file reacts:
+# connectivityd announces, the gate holds or releases, the sweeper reconciles. A
+# reaction cannot implement "never dial until confirmed", and no amount of moving
+# it earlier in rc.d helps -- netifd starts every autostart interface in one pass
+# milliseconds after it starts, so the first dial has already happened by the
+# time any hotplug consumer exists, and if that dial succeeds there is no second
+# setup for a late consumer to gate. Worse, RULE 4 forbids touching an interface
+# that is up, so a consumer arriving late must not undo it anyway. The handler
+# itself is the only thing in the right place at the right time.
+#
+# The handler calls this again every few ticks while it waits, each time in a
+# command substitution of its own, so that a gate turned off, a gate aimed at
+# another uplink and a daemon removed or disabled all take effect on an
+# interface that is already waiting. That is why the uplink's NAME is part of
+# the answer and not only the exit status.
+#
+# A NAMED UPLINK THAT CANNOT EXIST fails the plan, with one line in the log that
+# says which names connectivityd does publish. The name is free text typed by an
+# operator, and a name nothing will ever publish a verdict for is an interface
+# that waits for good on a spelling mistake. See hysteria_dialgate_uplink_known
+# for what counts as a name that can exist; an interface that is merely down is
+# one, and is waited for.
+#
+# The refusals here are the same ones hysteria_dialgate_close applies, minus the
+# two that cannot be answered from inside a setup script and do not need to be:
+#
+#   RULE 4, an interface that is already up. netifd runs a setup script only from
+#   __interface_set_up(), which is reached only while the interface is down, so
+#   this cannot be that interface. Asking ubus would be a fork per attempt to
+#   learn something the caller's own existence already proves.
+#
+#   RULE 5, autostart. Setup runs either because the interface is on auto or
+#   because somebody typed ifup, and interface_set_up() sets autostart on the
+#   second path before it gets here. Either way the answer is yes.
+#
+# RULE 6 (unnumbered) is applied, because it is as true here and as much a
+# reason this package has no business holding an interface back.
+#
+# THE ORDER. The configuration is loaded first, in this shell and not left to
+# the first reader: every read is "v=$(hysteria_dialgate_option ...)", which is
+# a subshell, so a cache filled by one of them dies with it and what looks like
+# one uci fork becomes one per option. The escape hatch is read next, so that an
+# operator who has turned the gate off pays for nothing after it. The uplink the
+# caller is to watch is resolved after those, here and not on every tick of the
+# caller's loop: the answer is a UCI read, and the caller is a setup script
+# netifd is waiting on. What hysteria_dialgate_gate_uplink prints -- a name, or
+# nothing for the rollup -- is this function's output.
+hysteria_dialgate_setup_plan() {
+	local config="$1" uplink
+
+	hysteria_dialgate_uci_load || return 2
+
+	hysteria_status_valid_name "$config" || return 1
+
+	hysteria_dialgate_wanted "$config" "" || return 1
+
+	hysteria_dialgate_connectivityd || return 1
+	hysteria_dialgate_unnumbered "$config" && return 1
+
+	uplink=$(hysteria_dialgate_gate_uplink "$config") || return 1
+
+	if [ -n "$uplink" ] && ! hysteria_dialgate_uplink_known "$uplink"; then
+		hysteria_dialgate_log warn \
+			"$config: connectivity_gate names \"$uplink\", which is neither an interface nor an uplink connectivityd is configured with, so the dial gate is not applied; connectivityd publishes: $(hysteria_dialgate_uplink_names)"
+		return 1
+	fi
+
+	printf '%s' "$uplink"
+}
+
+# ---------------------------------------------------------------------------
+# The wait inside the protocol handler
+
+# Whether a protocol handler is waiting on the dial gate for one interface at
+# this moment. This, and not the presence of the record, is a reader's test: the
+# record names the shell that wrote it, and it counts only while that pid is
+# still the handler running setup for this interface. A handler that netifd
+# killed leaves its record behind, and a pid the kernel has since handed to
+# another process is not a handler.
+#
+# On success the record's fields are left in HY_DG_WAIT_PID, HY_DG_WAIT_UPLINK,
+# HY_DG_WAIT_STATE and HY_DG_WAIT_SINCE, each as written -- so an empty uplink
+# is the rollup, and an empty state or since is one that was not known.
+hysteria_dialgate_wait_live() {
+	local wait_pid="" wait_uplink="" wait_state="" wait_since=""
+
+	HY_DG_WAIT_PID=""
+	HY_DG_WAIT_UPLINK=""
+	HY_DG_WAIT_STATE=""
+	HY_DG_WAIT_SINCE=""
+
+	hysteria_status_valid_name "$1" || return 1
+	_hysteria_read_kv "$(hysteria_dialgate_wait_file "$1")" wait_ 2>/dev/null || return 1
+	hysteria_dialgate_pid_is_handler "$wait_pid" "$1" || return 1
+
+	HY_DG_WAIT_PID="$wait_pid"
+	HY_DG_WAIT_UPLINK="$wait_uplink"
+	HY_DG_WAIT_STATE="$wait_state"
+	HY_DG_WAIT_SINCE="$wait_since"
+	return 0
+}
+
+# The pid a wait record names: the shell that waits. A function so that a suite
+# running the wait inside a subshell can say which process that is.
+hysteria_dialgate_wait_pid() { echo "$$"; }
+
+# What the handler's wait has to undo if it is signalled: the record it wrote
+# and the sleep it is blocked on. Globals because a trap action runs with no
+# arguments of its own.
+_HYSTERIA_DIALGATE_WAIT_FILE=""
+_HYSTERIA_DIALGATE_PAUSE_PID=""
+
+# One tick of the wait, as a background sleep and a "wait" on it rather than a
+# sleep in the foreground. A shell runs a trap only when its foreground command
+# returns, and netifd follows its SIGTERM with SIGKILL a second later, so a
+# handler blocked in a three-second foreground sleep would be killed with its
+# trap still pending and its record still on disk. "wait" returns at once when
+# a trapped signal arrives.
+hysteria_dialgate_pause() {
+	sleep "$1" &
+	_HYSTERIA_DIALGATE_PAUSE_PID=$!
+	wait "$_HYSTERIA_DIALGATE_PAUSE_PID"
+	_HYSTERIA_DIALGATE_PAUSE_PID=""
+}
+
+# The trap action of the wait: removes the record, ends the sleep, and exits
+# with the status the signal would have given. netifd ignores a setup script's
+# status, so the number is for whoever reads a process table.
+_hysteria_dialgate_wait_abort() {
+	[ -n "$_HYSTERIA_DIALGATE_WAIT_FILE" ] && rm -f "$_HYSTERIA_DIALGATE_WAIT_FILE"
+	[ -n "$_HYSTERIA_DIALGATE_PAUSE_PID" ] && kill "$_HYSTERIA_DIALGATE_PAUSE_PID" 2>/dev/null
+	exit "$1"
+}
+
+# Leaves the wait the ordinary way: the record goes and the traps are put back
+# to their defaults, so the rest of setup is signalled as it always was. A wait
+# that never wrote a record set no trap, and this then changes nothing.
+_hysteria_dialgate_wait_leave() {
+	[ -n "$_HYSTERIA_DIALGATE_WAIT_FILE" ] || return 0
+	rm -f "$_HYSTERIA_DIALGATE_WAIT_FILE"
+	_HYSTERIA_DIALGATE_WAIT_FILE=""
+	trap - TERM INT HUP
+}
+
+# hysteria_dialgate_wait blocks the protocol handler until the interface may
+# dial, and returns 0 in every case: it delays a dial and never refuses one.
+#
+# It returns at once when the plan says there is nothing to wait for, and
+# otherwise loops on HYSTERIA_DIALGATE_TICK until one of four things is true,
+# saying which in one line on stderr, which netifd sends to the log:
+#
+#   the governing verdict is "full"                 the ordinary end
+#   the plan no longer asks for a wait              the gate was turned off, or
+#                                                   the interface is no longer
+#                                                   one the gate applies to
+#   no verdict can ever come                        hysteria_dialgate_no_verdict
+#   netifd signals the script                       ifdown, a reload, a restart
+#
+# A daemon that is running and able to measure is waited for with no limit of
+# time. That is the policy: the dial is a QUIC handshake over the WAN whose
+# verdict is being waited for.
+#
+# WHAT IS READ, AND HOW OFTEN. The state file is read on every tick; it costs
+# one fork for the rollup. The configuration is read again every
+# HYSTERIA_DIALGATE_REPLAN_TICKS ticks, in a command substitution because it
+# loads UCI and this is netifd's own shell, and its answer replaces the uplink
+# being watched when the operator has aimed the gate elsewhere. The "no verdict"
+# rules are asked on the same ticks. connectivityd is asked for a fresh probe
+# when the wait begins and every HYSTERIA_DIALGATE_RECHECK_TICKS ticks after
+# that, so the wait does not sit out the daemon's own back-off.
+#
+# THE RECORD is hysteria_dialgate_wait_file. It is written when the wait
+# begins, written again whenever the uplink or the state it shows changes, and
+# removed on every way out: the three ordinary ones through
+# _hysteria_dialgate_wait_leave, and a signal through the trap, which is set
+# before the first write. A SIGKILL removes nothing, which is why a reader uses
+# hysteria_dialgate_wait_live.
+#
+# THE REASON GIVEN TO NETIFD, CONNECTIVITY_WAIT, is sent once when the wait
+# begins, and from a subshell. proto_notify_error starts with json_init, which
+# empties the JSON state of the shell that calls it, and this is the handler's
+# own shell: the interface configuration netifd loaded is in that state, and
+# the rest of setup and ppp_generic_setup read the user name, the password, the
+# MTU and the pppd options from it after this function returns.
+#
+# A named uplink that connectivityd has published no file for by the time the
+# boot allowance is over is said once, with the names it does publish. Such a
+# name passed the plan -- it is an interface, or a configured uplink -- so the
+# wait goes on; the line is for the operator who meant another one.
+hysteria_dialgate_wait() {
+	local config="$1"
+	local uplink plan state ticks=0 said=0 shown="" since="" ended="" now
+	local told_missing=0
+
+	hysteria_status_valid_name "$config" || return 0
+	rm -f "$(hysteria_dialgate_wait_file "$config")"
+
+	uplink=$(hysteria_dialgate_setup_plan "$config" 2>/dev/null) || return 0
+
+	while :; do
+		if [ "$ticks" != 0 ] && [ $((ticks % HYSTERIA_DIALGATE_REPLAN_TICKS)) = 0 ]; then
+			plan=$(hysteria_dialgate_setup_plan "$config" 2>/dev/null)
+			case "$?" in
+			0)
+				if [ "$plan" != "$uplink" ]; then
+					echo "hysteria: the dial gate now follows ${plan:-any uplink} instead of ${uplink:-any uplink}" >&2
+					uplink="$plan"
+					told_missing=0
+				fi
+				;;
+			2) ;;
+			*)
+				ended=plan
+				break
+				;;
+			esac
+		fi
+
+		state=$(hysteria_dialgate_verdict "$uplink")
+		if [ "$state" = full ]; then
+			ended=full
+			break
+		fi
+
+		if [ $((ticks % HYSTERIA_DIALGATE_REPLAN_TICKS)) = 0 ] &&
+			hysteria_dialgate_no_verdict "$uplink"; then
+			ended=rule
+			break
+		fi
+
+		if [ "$said" = 0 ]; then
+			said=1
+			since=$(hysteria_uptime)
+			_HYSTERIA_DIALGATE_WAIT_FILE=$(hysteria_dialgate_wait_file "$config")
+			trap '_hysteria_dialgate_wait_abort 143' TERM
+			trap '_hysteria_dialgate_wait_abort 130' INT
+			trap '_hysteria_dialgate_wait_abort 129' HUP
+			echo "hysteria: waiting for ${uplink:-any uplink} to be confirmed working before dialling; ifdown $config to stop waiting" >&2
+			( proto_notify_error "$config" CONNECTIVITY_WAIT )
+		fi
+
+		if [ "$uplink|$state" != "$shown" ]; then
+			shown="$uplink|$state"
+			_hysteria_dialgate_write "$_HYSTERIA_DIALGATE_WAIT_FILE" \
+				"pid=$(hysteria_dialgate_wait_pid)" \
+				"uplink=$uplink" \
+				"state=$state" \
+				"since=$since"
+		fi
+
+		if [ $((ticks % HYSTERIA_DIALGATE_RECHECK_TICKS)) = 0 ]; then
+			hysteria_dialgate_recheck "$uplink"
+		fi
+
+		if [ -n "$uplink" ] && [ "$told_missing" = 0 ] &&
+			[ ! -f "$(hysteria_dialgate_uplink_file "$uplink")" ] &&
+			now=$(hysteria_uptime) && [ -n "$now" ] &&
+			[ "$now" -ge "$HYSTERIA_DIALGATE_BOOT_ALLOWANCE" ]; then
+			told_missing=1
+			echo "hysteria: connectivityd publishes no verdict for $uplink yet; it publishes: $(hysteria_dialgate_uplink_names)" >&2
+		fi
+
+		hysteria_dialgate_pause "$HYSTERIA_DIALGATE_TICK"
+		ticks=$((ticks + 1))
+	done
+
+	_hysteria_dialgate_wait_leave
+
+	case "$ended" in
+	full)
+		[ "$said" = 1 ] &&
+			echo "hysteria: ${uplink:-an uplink} is confirmed working, dialling" >&2
+		;;
+	plan)
+		if hysteria_dialgate_connectivityd; then
+			echo "hysteria: the dial gate no longer applies to $config, dialling" >&2
+		else
+			echo "hysteria: dialling without a confirmed uplink: $(hysteria_dialgate_rule_text absent)" >&2
+		fi
+		;;
+	rule)
+		echo "hysteria: dialling without a confirmed uplink: $(hysteria_dialgate_rule_text "$HY_DG_RULE" "$uplink")" >&2
+		;;
+	esac
+	return 0
+}
+
+# ---------------------------------------------------------------------------
+# The sweeper
+
+# The gate file's fields, as gate_uplink and friends.
+#
+# A function of its own so the caller reads one line rather than five, and
+# _hysteria_read_kv rather than "." because this file is written by a process
+# that may have been replaced since, and a file that gets sourced is a file that
+# gets executed.
+_hysteria_dialgate_read_gate() {
+	_hysteria_read_kv "$1" gate_ 2>/dev/null || return 1
+	return 0
+}
+
+# One pass over an interface that has a hold record, after the probe has
+# answered. Returns 0 while the hold is still worth watching and 1 once it is
+# gone. Called in the sweeper's own shell, never in a command substitution,
+# because hysteria_dialgate_no_verdict keeps a count there.
+#
+# The checks, in the order they are made and for these reasons:
+#
+#   NETIFD IS THE AUTHORITY on whether the interface is held, and the record is
+#   only this package's note. A netifd restart brings every interface back
+#   available, so a hold can evaporate with nothing telling us. The record is
+#   dropped only when netifd SAYS available. A status with no usable "available"
+#   field is netifd not having said, and that is a reason to come back on the
+#   next tick: dropping the record on it would leave the interface unavailable
+#   with nothing recorded, which is the state nothing else can find.
+#
+#   THE OPERATOR'S INSTRUCTION, before any measurement. A gate turned off
+#   releases whatever the uplink is doing. A gate aimed elsewhere -- another
+#   uplink, or the rollup -- keeps the hold and moves it: the record is
+#   rewritten for what governs the interface now, and the checks below are made
+#   against that. A value that cannot name an uplink at all is a configuration
+#   error and releases, as every failure of this file's own checks does. So
+#   does a name that hysteria_dialgate_uplink_known refuses: nothing will ever
+#   publish a verdict for it, a held interface is one netifd starts no handler
+#   for, and so the same rule in hysteria_dialgate_setup_plan cannot be what
+#   ends this hold. The log line gives the names connectivityd does publish.
+#
+#   NO VERDICT CAN EVER COME: hysteria_dialgate_no_verdict, the same function
+#   the handler's wait asks. close is reached only from an announcement, and a
+#   daemon that is gone, stopped or unable to probe announces nothing, so
+#   without this the hold would stand for a verdict that cannot arrive. The log
+#   line names the rule.
+#
+#   "full" is the only verdict that releases. An uplink that has gone from
+#   portal to limited has not been confirmed working; it has only stopped being
+#   recognisable as a portal.
+_hysteria_dialgate_sweep_held() {
+	local config="$1" file="$2" recorded="$3" at="$4"
+	local gov state
+
+	if [ "$HY_DG_AVAILABLE" = 1 ]; then
+		hysteria_dialgate_log notice \
+			"$config: netifd is no longer holding this interface, dropping the record"
+		rm -f "$file"
+		return 1
+	fi
+	[ "$HY_DG_AVAILABLE" = 0 ] || return 0
+
+	if ! hysteria_dialgate_wanted "$config" ""; then
+		hysteria_dialgate_open "$config" || return 0
+		hysteria_dialgate_log notice \
+			"$config: the dial gate has been disarmed, releasing"
+		return 1
+	fi
+
+	if ! gov=$(hysteria_dialgate_gate_uplink "$config"); then
+		hysteria_dialgate_open "$config" || return 0
+		hysteria_dialgate_log warn \
+			"$config: connectivity_gate is not a value the dial gate can use, releasing"
+		return 1
+	fi
+
+	if [ -n "$gov" ] && ! hysteria_dialgate_uplink_known "$gov"; then
+		hysteria_dialgate_open "$config" || return 0
+		hysteria_dialgate_log warn \
+			"$config: connectivity_gate names \"$gov\", which is neither an interface nor an uplink connectivityd is configured with, releasing; connectivityd publishes: $(hysteria_dialgate_uplink_names)"
+		return 1
+	fi
+
+	if [ "$gov" != "$recorded" ] &&
+		_hysteria_dialgate_write "$file" \
+			"uplink=$gov" \
+			"since=$(_hysteria_dialgate_since_of "$gov")" \
+			"at=$at"; then
+		hysteria_dialgate_log notice \
+			"$config: the hold now follows ${gov:-any uplink} instead of ${recorded:-any uplink}"
+	fi
+
+	if hysteria_dialgate_no_verdict "$gov"; then
+		hysteria_dialgate_open "$config" || return 0
+		hysteria_dialgate_log notice \
+			"$config: released, $(hysteria_dialgate_rule_text "$HY_DG_RULE" "$gov")"
+		return 1
+	fi
+
+	state=$(hysteria_dialgate_verdict "$gov")
+	if [ "$state" = full ]; then
+		hysteria_dialgate_open "$config" || return 0
+		hysteria_dialgate_log notice \
+			"$config: released, ${gov:-an uplink} is confirmed working"
+		return 1
+	fi
+
+	return 0
+}
+
+# One pass over one configured interface. Returns 0 while there is still
+# something to watch and 1 when there is not. The value is the sweeper's "is
+# there still work" flag: a 1 reaches hysteria_dialgate_sweep as pending=0, and
+# on that do_watchdog leaves its loop and the sweeper exits.
+#
+# A PROBE THAT FAILS is a reason to come back while a gate file exists, and a
+# reason to stop only when none does. "Did not answer" and "does not exist"
+# arrive as the same failure. With no record, netifd not knowing the interface
+# means there is nothing to reconcile against, and an answer made up here is how
+# a sweeper starts interfaces nobody asked it to. With a record, a 1 would end
+# the sweeper while the gate file is on disk and netifd is holding the interface
+# down. The sweeper's loop is what notices the uplink being confirmed and what
+# notices the operator disarming the gate, so an interface whose ubus query lost
+# one race would be held with nothing left to release it. The probe fails for
+# ordinary reasons, and the one that matters most is netifd restarting: that is
+# when RULE 7 needs to run, because a restarted netifd brings every interface
+# back available=true with the gate file still recorded.
+#
+# An interface that has a record goes to _hysteria_dialgate_sweep_held.
+#
+# RULE 7. A hysteria interface netifd has marked unavailable with no gate file
+# behind it is made available again. Nothing else on the router writes that flag
+# for this protocol -- hysteria.sh registers no host dependencies, and with none
+# registered netifd never touches "available" for an interface -- so this is
+# either a hold whose record was lost or one that was not fully written, and
+# nothing but this rule undoes it. The interface is watched for one more pass,
+# so that a release which did not take is seen and not assumed.
+#
+# The exception is RULE 6 again, where something else is a writer: ppp.sh
+# registers a host dependency for an unnumbered interface, and
+# proto_ext_check_dependencies() is what set the flag. Repairing it would start
+# an interface netifd has decided cannot run yet.
+_hysteria_dialgate_sweep_one() {
+	local config="$1"
+	local file
+	local gate_uplink="" gate_since="" gate_at=""
+
+	file=$(hysteria_dialgate_file "$config")
+	_hysteria_dialgate_read_gate "$file"
+
+	if ! hysteria_dialgate_probe "$config"; then
+		[ -f "$file" ] && return 0
+		return 1
+	fi
+
+	if [ -f "$file" ]; then
+		_hysteria_dialgate_sweep_held "$config" "$file" "$gate_uplink" "$gate_at"
+		return
+	fi
+
+	if [ "$HY_DG_AVAILABLE" = 0 ]; then
+		if hysteria_dialgate_unnumbered "$config"; then
+			return 1
+		fi
+		hysteria_dialgate_log warn \
+			"$config: netifd has it unavailable with no dial gate holding it, releasing"
+		hysteria_dialgate_set_available "$config" 1
+		return 0
+	fi
+
+	return 1
+}
+
+# hysteria_dialgate_sweep runs one pass and returns 0 while there is still
+# something worth watching, so the caller's loop condition is this function.
+#
+# It reconciles against netifd and not against its own files: the files say
+# what the gate did, and netifd says what the state of the interface is.
+#
+# THE CONFIGURATION is read again on each pass and not cached for the life of
+# the sweeper, because the operator can arm or disarm the gate while a hold is
+# standing. It is loaded here, in this shell, so that the readers find it cached
+# and do not each fork uci inside a subshell of their own. What the pass before
+# loaded is dropped first, because a load does not unset an option that has
+# since been deleted: see hysteria_dialgate_uci_forget.
+#
+# A CONFIGURATION THAT CANNOT BE READ abandons the pass with 0, and every hold
+# is left as it stands. hysteria_dialgate_interfaces prints nothing and fails
+# when config_load did not happen -- a concurrent "uci commit" is enough -- and
+# its output alone cannot tell that from a configuration with no hysteria
+# interface in it. The two demand opposite things: a section that has been
+# deleted must be released, and a configuration that could not be read must
+# release nothing, because the loop over the recorded holds treats everything
+# missing from $seen as deleted, and would release every hold on the router and
+# log each interface as no longer configured. Returning 0 keeps the sweeper
+# alive to come back on the next tick: the sweeper is what notices the gate
+# being disarmed and what reconciles with netifd, so a hold whose sweeper exited
+# over a transient uci error would stand until something else announced a
+# state, and with connectivityd stopped nothing would. This cannot spin on a
+# router that holds nothing: a hold is taken only through
+# hysteria_dialgate_wanted, which reads UCI, so a router whose configuration
+# can never be read takes no hold and starts no sweeper to abandon a pass. The
+# warning is written once per run of failures and not once per tick: a pass
+# comes back on every tick, and a line for each one would push everything else
+# out of the log ring.
+#
+# A HOLD WHOSE INTERFACE IS NOT IN THE LIST -- usually because it has been
+# deleted from /etc/config/network -- is released, because its record would
+# sit in the status output describing an interface that does not exist.
+# RELEASE FIRST, FORGET SECOND, and never the other way round. "Absent from
+# UCI" does not imply "netifd has forgotten it", and there are two ordinary
+# ways for the two to disagree while netifd is holding available=0:
+#
+#   - the operator edited /etc/config/network without reloading. UCI has
+#     dropped the section; netifd still has the interface.
+#   - hysteria_status_valid_name rejected the name, which drops it from $seen
+#     as surely as deleting it would.
+#
+# A config_load that fails is not a third way: a pass that could not read the
+# configuration is abandoned before that loop, because an empty $seen would
+# bring every held interface to it.
+#
+# Removing the record in either case cannot be recovered from on the router:
+# hysteria_dialgate_held globs for the file just deleted, so "dialgate open"
+# with no arguments -- the prerm path, and the operator's own way out -- finds
+# nothing to lift, and RULE 7's repair in _hysteria_dialgate_sweep_one is
+# reached only for interfaces that are in the list. The interface stays down,
+# ifup does nothing because interface_set_up() returns while available is
+# false, and no error anywhere explains it. Only a netifd restart clears it.
+#
+# hysteria_dialgate_open draws the distinction: it clears the flag and removes
+# the file, and it fails while KEEPING the record when the call does not go
+# through. The record is dropped without a release only once ubus has ANSWERED
+# that it lists no such interface. A status call that failed is not that
+# answer -- a busy netifd and a restarting ubusd fail it too -- so
+# hysteria_dialgate_ubus_has is asked, which tells "not listed" from "could not
+# ask", and everything short of "not listed" keeps the record and comes back.
+hysteria_dialgate_sweep() {
+	local config configured pending=0 seen=" "
+
+	hysteria_dialgate_uci_forget
+	hysteria_dialgate_uci_load
+
+	if ! configured=$(hysteria_dialgate_interfaces); then
+		[ "$_HYSTERIA_DIALGATE_UCI_SAID" = 1 ] || hysteria_dialgate_log warn \
+			"could not read the network configuration; this pass is abandoned and every hold is left exactly as it stands"
+		_HYSTERIA_DIALGATE_UCI_SAID=1
+		return 0
+	fi
+	_HYSTERIA_DIALGATE_UCI_SAID=0
+
+	for config in $configured; do
+		seen="$seen$config "
+		_hysteria_dialgate_sweep_one "$config" && pending=1
+	done
+
+	for config in $(hysteria_dialgate_held); do
+		case "$seen" in
+		*" $config "*) continue ;;
+		esac
+		if hysteria_dialgate_open "$config"; then
+			hysteria_dialgate_log notice \
+				"$config: no longer configured, released and its record dropped"
+			continue
+		fi
+		hysteria_dialgate_ubus_has "network.interface.$config"
+		if [ "$?" = 1 ]; then
+			hysteria_dialgate_log notice \
+				"$config: no longer known to netifd, dropping its dial gate record"
+			rm -f "$(hysteria_dialgate_file "$config")"
+		else
+			hysteria_dialgate_log warn \
+				"$config: no longer configured but netifd would not release it, retrying"
+			pending=1
+		fi
+	done
+
+	[ "$pending" = 1 ]
+}

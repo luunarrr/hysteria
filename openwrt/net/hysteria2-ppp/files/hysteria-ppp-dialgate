@@ -1,0 +1,545 @@
+#!/bin/sh
+# The connectivity dial gate's front end.
+#
+#   hysteria2-ppp-dialgate apply <uplink> <state>
+#   hysteria2-ppp-dialgate open [<interface> ...]
+#   hysteria2-ppp-dialgate ensure
+#   hysteria2-ppp-dialgate watchdog [persist]
+#
+# "apply" is what /etc/hotplug.d/connectivity/20-hysteria runs, once per
+# announcement from connectivityd. "open" lifts a hold -- named interfaces, or
+# every one of them, which is what the package's prerm and postinst use; a name
+# that is neither a hysteria interface nor holding a gate is refused rather than
+# handed to netifd. "watchdog" is the sweeper; apply starts it when a hold
+# stands and no sweeper is recorded, and it exits on its own once there is
+# nothing left to reconcile. "watchdog persist" is the same sweeper for a
+# service manager, and the form the hysteria init script registers with procd:
+# it does not exit, it idles while nothing is held, and while it runs it is the
+# recorded sweeper, so apply starts no other. "ensure" starts the sweeper when
+# a hold is recorded and none is running, for a caller that is not an
+# announcement.
+#
+# Every rule and every refusal lives in hysteria2-ppp-dialgatelib beside this.
+# What is here is the lock, the process management, and the one line of log an
+# operator reads afterwards.
+
+# Where this script is installed, as a function because the watchdog re-executes
+# it and $0 is whatever the caller happened to type.
+hysteria_dialgate_self() { echo /usr/libexec/hysteria2-ppp-dialgate; }
+
+# The same conditional-source idiom the rest of the package uses, and here it is
+# what makes this file testable at all: tests/dialgate.sh sources the source-tree
+# library first and then this script, and without the guard this line would
+# replace the copy under test with whatever the machine running the suite happens
+# to have in /usr/libexec -- on a developer's machine, nothing.
+#
+# The path stays a literal. A root process that took the location of what it
+# sources from the environment would execute whatever anything able to set that
+# variable pointed it at, and the hotplug environment this runs in is populated
+# by another package.
+#
+# HYSTERIA_TEST_RUN_DIR is dropped on the same branch and for the same reason.
+# Every path the gate writes is built from it, the lock it removes included, and
+# it exists for the suites alone. A suite has sourced the library before it
+# sources this file, so it never takes this branch and its setting stands; the
+# installed script always takes it, so nothing in the environment it was started
+# with can move the gate's files.
+LIB=/usr/libexec/hysteria2-ppp-dialgatelib
+if ! command -v hysteria_dialgate_close >/dev/null 2>&1; then
+	unset HYSTERIA_TEST_RUN_DIR
+	if [ ! -r "$LIB" ]; then
+		logger -t hysteria -p daemon.err "dialgate: cannot read $LIB, the connectivity gate is not running"
+		exit 1
+	fi
+	# shellcheck disable=SC1090  # installed alongside this script by the package
+	. "$LIB"
+fi
+
+log() { hysteria_dialgate_log "$1" "$2"; }
+
+usage() {
+	cat >&2 <<'EOF'
+usage: hysteria2-ppp-dialgate apply <uplink> <state>
+       hysteria2-ppp-dialgate open [<interface> ...]
+       hysteria2-ppp-dialgate ensure
+       hysteria2-ppp-dialgate watchdog [persist]
+EOF
+	exit 2
+}
+
+# ---------------------------------------------------------------------------
+# The sweeper
+
+# Started detached and recorded, the same shape the protocol handler uses for its
+# link supervisors: nothing here is anybody's child for long, and a pid file is
+# the only way to find it again.
+#
+# Only ever called WITH THE LOCK HELD. That is what makes the test and the fork
+# atomic against a second announcement doing the same thing; see do_apply for
+# the race that costs. The consequence is that the sweeper this forks blocks on
+# its own first lock_acquire until the caller releases.
+#
+# The recorded pid counts only while it is still a copy of this script. A
+# sweeper that was killed leaves its pid in the file, and the kernel may give
+# that number to a process that lives for weeks; read as "the sweeper is
+# running", that would mean no sweeper ever again.
+#
+# The pid is written by the parent and not by the child. A child that writes
+# its own pid has not necessarily been scheduled by the time the next
+# announcement looks, so the file would be empty and a second sweeper would
+# start. The caller's lock is what makes the function atomic; the parent's
+# write only makes the record immediate.
+#
+# 2>/dev/null stands BEFORE the redirect it guards and not after it. The shell
+# reports a failed redirect against whatever stderr is in force at the moment
+# that redirect is processed, so a trailing one arrives too late to suppress
+# anything -- and this runs out of a hotplug handler, where a stray diagnostic
+# goes wherever connectivityd's hotplug-call left stderr pointing. The write
+# itself failing is the worse half: the sweeper is then running with nothing
+# able to find it, so watchdog_stop cannot reach it on the removal path and
+# the next announcement forks a second one.
+watchdog_ensure() {
+	local pidfile pid=""
+
+	pidfile=$(hysteria_dialgate_watchdog_pid)
+	if [ -r "$pidfile" ]; then
+		read -r pid 2>/dev/null < "$pidfile"
+		[ -n "$pid" ] && hysteria_dialgate_pid_is_gate "$pid" && return 0
+	fi
+
+	"$(hysteria_dialgate_self)" watchdog >/dev/null 2>&1 </dev/null &
+	echo $! 2>/dev/null > "$pidfile"
+	return 0
+}
+
+# Stops the recorded sweeper and forgets it. The signal goes only to a pid that
+# is still a copy of this script: the file outlives a sweeper that was killed,
+# and the number in it may by now belong to a process this package never
+# started. Never to the caller itself, which is how a persistent sweeper can
+# use this to replace whichever sweeper was recorded before it.
+watchdog_stop() {
+	local pidfile pid=""
+
+	pidfile=$(hysteria_dialgate_watchdog_pid)
+	[ -r "$pidfile" ] || return 0
+	read -r pid 2>/dev/null < "$pidfile"
+	[ -n "$pid" ] && [ "$pid" != "$$" ] && hysteria_dialgate_pid_is_gate "$pid" &&
+		kill -TERM "$pid" 2>/dev/null
+	rm -f "$pidfile"
+	return 0
+}
+
+# Removed only if it still names us. A sweeper that was killed and replaced does
+# not own the file any more, and deleting it would leave its successor
+# unfindable -- the same reasoning as hysteria_release_slot's readlink test.
+watchdog_release() {
+	local pidfile p=""
+
+	pidfile=$(hysteria_dialgate_watchdog_pid)
+	[ -r "$pidfile" ] || return 0
+	read -r p 2>/dev/null < "$pidfile"
+	[ "$p" = "$$" ] && rm -f "$pidfile"
+	return 0
+}
+
+# How many ticks a sweeper that was told to persist lets pass between two full
+# passes while nothing is held. Sixty seconds at the shipped tick.
+HYSTERIA_DIALGATE_IDLE_TICKS=20
+
+# The sweeper's loop, in two forms.
+#
+# "watchdog" is the form an announcement starts when no sweeper is recorded,
+# which is a router whose hysteria service is stopped or disabled. It makes a
+# pass every tick for as long as hysteria_dialgate_sweep says something is
+# worth watching, and exits when nothing is.
+#
+# "watchdog persist" is the form for a service manager that restarts what it
+# runs. It never exits on its own, which is what closes the one gap the first
+# form has: a sweeper that is killed is replaced only by the next announcement,
+# and a connectivityd that is stopped, or told not to call hotplug, never makes
+# one. It records itself as the sweeper when it starts, stopping any other that
+# is recorded, so an announcement finds it and starts no second one. While
+# nothing is held it makes a full pass only every HYSTERIA_DIALGATE_IDLE_TICKS
+# ticks -- that pass is what finds an interface netifd has unavailable with no
+# record behind it -- and between those it does nothing but look for a hold
+# record, which is one glob in a subshell and no call to ubus or uci.
+#
+# A LOCK THAT CANNOT BE TAKEN is not a reason to stop reconciling: whatever
+# holds it is doing the same work. After five failures in a row the first form
+# gives up, but only when nothing is held. While something is held it keeps
+# trying, because the lock helper breaks a lock whose owner is gone, so a lock
+# that still cannot be taken has a live holder, and the cost of one process
+# ticking is smaller than the cost of a hold with nothing left to release it.
+#
+# A SIGNAL ends the sweeper through the trap, which gives back the lock before
+# the pid file. procd stops this process on every stop, restart and reload of
+# the hysteria service, and a signal that arrives in the middle of a pass finds
+# the lock taken; hysteria_dialgate_lock_release removes it only when it still
+# names this process.
+do_watchdog() {
+	local persist="$1" more locked=0 idle=0
+
+	trap 'hysteria_dialgate_lock_release; watchdog_release; exit 0' TERM INT
+
+	if [ "$persist" = persist ] && hysteria_dialgate_lock_acquire; then
+		watchdog_stop
+		echo "$$" 2>/dev/null > "$(hysteria_dialgate_watchdog_pid)"
+		hysteria_dialgate_lock_release
+	fi
+
+	while :; do
+		if [ "$persist" = persist ] && [ "$idle" -gt 0 ] &&
+			[ -z "$(hysteria_dialgate_held)" ]; then
+			idle=$((idle - 1))
+			sleep "$HYSTERIA_DIALGATE_TICK"
+			continue
+		fi
+		idle=0
+
+		if hysteria_dialgate_lock_acquire; then
+			locked=0
+			hysteria_dialgate_sweep
+			more=$?
+			hysteria_dialgate_lock_release
+			if [ "$more" != 0 ]; then
+				[ "$persist" = persist ] || break
+				idle=$HYSTERIA_DIALGATE_IDLE_TICKS
+			fi
+		else
+			locked=$((locked + 1))
+			if [ "$locked" -ge 5 ]; then
+				if [ "$persist" = persist ] || [ -n "$(hysteria_dialgate_held)" ]; then
+					log warn "could not take the dial gate lock for a minute; the sweeper keeps trying rather than leaving a hold with nothing to release it"
+					locked=0
+				else
+					log err "could not take the dial gate lock for a minute, stopping the sweeper; nothing is held, so there is nothing left to release"
+					break
+				fi
+			fi
+		fi
+		sleep "$HYSTERIA_DIALGATE_TICK"
+	done
+
+	watchdog_release
+	return 0
+}
+
+# Starts the sweeper when a hold is recorded and none is running, and does
+# nothing otherwise. For callers that are not an announcement: the protocol
+# handler runs it at the start of every setup, so a sweeper that died is
+# replaced as soon as any hysteria interface on the router is set up again.
+do_ensure() {
+	[ -n "$(hysteria_dialgate_held)" ] || return 0
+	hysteria_dialgate_lock_acquire || return 0
+	[ -n "$(hysteria_dialgate_held)" ] && watchdog_ensure
+	hysteria_dialgate_lock_release
+	return 0
+}
+
+# ---------------------------------------------------------------------------
+# One announcement
+
+# One announcement, applied to one interface.
+#
+# A state short of "full" is offered to the gate, which decides; what is left
+# here is at most one line of log. The line names what the hold was taken for,
+# read back from the record, because for an interface that names no uplink that
+# is the rollup and not the uplink that announced.
+#
+# "full" lifts a hold only when what GOVERNS that hold is "full". The record
+# says what governs it: a name, or nothing for the rollup, and
+# hysteria_dialgate_verdict reads either. So a second WAN reporting itself
+# healthy lifts a hold taken on the rollup, which is right, and does not lift
+# one whose record names the first WAN, which would be the multi-WAN mistake
+# connectivity_gate exists to prevent.
+#
+# A verdict that says connectivityd cannot measure what governs the interface
+# lifts a standing hold too, here and not only in the sweeper. The gate refuses
+# such a verdict with "cannot_measure" whether or not a hold is recorded, and
+# connectivityd publishes most of them as a repeat of "unknown", with no
+# transition, so this announcement may be the only one that ever says it.
+#
+# Most refusals are the ordinary case and stay out of the log: a portal
+# re-announces every thirty seconds, and an interface that is up or not gated
+# would put a line in the ring each time and push out everything worth reading.
+# What is logged is the release of a hold that has nothing left to wait for, and
+# the two tokens that mean this package tried to hold an interface and could
+# not, which is a fault and not a decision.
+apply_one() {
+	local config="$1" uplink="$2" state="$3"
+	local reason file
+	local gate_uplink="" gate_since="" gate_at=""
+
+	file=$(hysteria_dialgate_file "$config")
+
+	if [ "$state" != full ]; then
+		if reason=$(hysteria_dialgate_close "$config" "$uplink" "$state"); then
+			if [ -z "$reason" ]; then
+				_hysteria_read_kv "$file" gate_ 2>/dev/null
+				log notice "$config: held down until ${gate_uplink:-any uplink} is confirmed working"
+				HYSTERIA_DIALGATE_HELD=1
+			fi
+			return 0
+		fi
+
+		case "$reason" in
+		cannot_measure)
+			[ -f "$file" ] || return 0
+			if hysteria_dialgate_open "$config"; then
+				log notice "$config: released, $(hysteria_dialgate_rule_text cannot_measure "$(hysteria_dialgate_gate_uplink "$config")")"
+			else
+				log warn "$config: could not release the interface, the sweeper will retry"
+			fi
+			;;
+		write_failed | netifd_refused)
+			log err "$config: could not hold the interface down ($reason)"
+			;;
+		esac
+		return 0
+	fi
+
+	[ -f "$file" ] || return 0
+	_hysteria_read_kv "$file" gate_ 2>/dev/null
+	[ "$(hysteria_dialgate_verdict "$gate_uplink")" = full ] || return 0
+
+	if hysteria_dialgate_open "$config"; then
+		log notice "$config: released, ${gate_uplink:-an uplink} is confirmed working"
+	else
+		log warn "$config: could not release the interface, the sweeper will retry"
+	fi
+	return 0
+}
+
+# "apply": one announcement, offered to every hysteria interface in the
+# configuration, under the lock.
+#
+# THE UPLINK NAME is about to be joined to a path and compared against a UCI
+# value, and it arrives in an environment variable set by another package. That
+# package also admits "." and "-" in an uplink name and this one does not, so
+# an uplink named with either is one this gate holds nothing for.
+#
+# THE STATE is the verdict of the announcement, unless the state file says
+# something newer. connectivityd writes every state file before it forks
+# hotplug-call, so at the instant of the announcement the two agree by
+# construction -- but this runs detached and behind a lock, and a portal that
+# cleared during the wait for the lock must not be acted on as though it were
+# still there.
+#
+# THE CONFIGURATION is loaded in this shell, so that the option reads inside
+# the loop -- each of which is a command substitution and therefore a subshell
+# -- find it cached and do not fork uci one at a time.
+#
+# THE SWEEPER is started INSIDE the lock, and it has to be. After the release
+# this would be a race: the hotplug file starts "apply" in the background and
+# returns, so the apply of one announcement can still be running when the next
+# one starts. Two of them can then both find no live pid, both fork a sweeper,
+# and the second's write to the pid file orphans the first. An orphan goes on
+# sweeping with nothing able to find it -- watchdog_stop, which is the prerm's
+# way of stopping the sweeper before the package goes, reads that file and
+# would signal the wrong process. The cost of holding the lock across the fork
+# is bounded and small: the child blocks on its own first lock_acquire until
+# the release that follows, and that helper retries, so its first pass is at
+# worst a second late against a three-second tick. Nothing it decides depends
+# on when it starts looking.
+#
+# It is started whenever ANYTHING is held, not only when this announcement is
+# what took the hold. HYSTERIA_DIALGATE_HELD is set once, on the announcement
+# that closes the gate; every repeat announcement of a portal -- one every
+# thirty seconds, for as long as the portal stands -- takes
+# hysteria_dialgate_close's already-held branch, which prints a reason, so the
+# flag stays 0. The sweeper can die while a hold stands: it is killed on
+# upgrade and the kernel can kill it for memory. A lock it cannot take does not
+# end it while something is held; it gives up on the lock only when nothing is
+# held. A dead sweeper has to be replaced here, because the sweeper is what
+# notices the gate being disarmed and what reconciles with netifd: a hold with
+# no sweeper stands until something else announces a state, and with
+# connectivityd stopped or removed nothing does. watchdog_ensure is idempotent
+# and guarded by the pid file, so on the ordinary path where the sweeper is
+# alive this costs one read.
+do_apply() {
+	local uplink="$1" state="$2" config current
+
+	[ -n "$uplink" ] && [ -n "$state" ] || usage
+
+	hysteria_status_valid_name "$uplink" || {
+		log warn "connectivity announcement for a name that cannot be an uplink, ignored"
+		return 0
+	}
+
+	if ! hysteria_dialgate_lock_acquire; then
+		log warn "could not take the dial gate lock, dropping this announcement; the sweeper reconciles either way"
+		return 0
+	fi
+
+	current=$(hysteria_dialgate_uplink_state "$uplink") && [ -n "$current" ] &&
+		state="$current"
+
+	hysteria_dialgate_uci_load
+
+	HYSTERIA_DIALGATE_HELD=0
+	for config in $(hysteria_dialgate_interfaces); do
+		apply_one "$config" "$uplink" "$state"
+	done
+
+	if [ "$HYSTERIA_DIALGATE_HELD" = 1 ] || [ -n "$(hysteria_dialgate_held)" ]; then
+		watchdog_ensure
+	fi
+
+	hysteria_dialgate_lock_release
+	return 0
+}
+
+# ---------------------------------------------------------------------------
+# Lifting holds by hand, and on the way out of the package
+
+# Whether this package has any business writing netifd's "available" flag for
+# this name.
+#
+# hysteria_dialgate_open over an interface with no gate file falls through to
+# "netifd says it is unavailable, so set it available", which is the repair for a
+# hold whose record was lost and is entirely wrong for anything else on the
+# router. Without this guard "dialgate open lan" makes lan available, and an
+# operator's typo or a script passing the wrong name is the whole of what it
+# takes -- for an unnumbered interface, or one netifd has held down on a host
+# dependency of its own, that starts an interface netifd had decided cannot run
+# yet, and nothing logs that we were the ones who did it.
+#
+# Any one signal is enough, and it must be any rather than all. On the removal
+# path the interfaces have already been torn down, so the meta file
+# hysteria_status_interfaces looks for is gone and the gate file is the only
+# thing left that remembers the hold -- which is exactly the case the prerm has
+# to work in. The gate file is tested first, so the ordinary "open everything"
+# never globs for meta files at all.
+#
+# The third signal is the configuration: a section of /etc/config/network whose
+# protocol is hysteria. It is what makes a hold repairable after its record has
+# been lost, because an interface that is held down has no meta file either --
+# teardown removed it. An unnumbered one is left out, as the sweeper leaves it
+# out: netifd's own host dependency writes the flag for such an interface.
+interface_is_ours() {
+	local name="$1" other
+
+	hysteria_status_valid_name "$name" || return 1
+	[ -f "$(hysteria_dialgate_file "$name")" ] && return 0
+
+	for other in $(hysteria_status_interfaces); do
+		[ "$other" = "$name" ] && return 0
+	done
+
+	for other in $(hysteria_dialgate_interfaces); do
+		[ "$other" = "$name" ] || continue
+		hysteria_dialgate_unnumbered "$name" && return 1
+		return 0
+	done
+	return 1
+}
+
+# Every name "open" with no arguments goes over: each recorded hold, then each
+# hysteria interface in the configuration that is not already in the list. The
+# second half is for a hold whose record was lost; hysteria_dialgate_open says
+# nothing to netifd about an interface that is available, so it costs a status
+# read per interface and changes nothing on a router where no record was lost.
+open_all_names() {
+	local held name out
+
+	held=$(hysteria_dialgate_held)
+	out="$held"
+	for name in $(hysteria_dialgate_interfaces); do
+		case " $(echo $held) " in
+		*" $name "*) continue ;;
+		esac
+		out="$out $name"
+	done
+	echo "$out"
+}
+
+# "open", for named interfaces or for all of them.
+#
+# The network configuration is loaded in this shell before anything reads an
+# option, so that the reads -- each a command substitution -- find it already
+# there. A load that fails costs only the configured half of the list: the
+# recorded holds are found by a glob and need no configuration.
+#
+# A name that is not ours is refused with a warning and a failing status when
+# the operator typed it. With no names given the only such name is an
+# unnumbered interface taken from the configuration, which is passed over by
+# rule and is not an error.
+#
+# THE LOCK is taken first, and everything else after it. The enumeration of the
+# holds and the stop of the sweeper are both inside the lock, for one reason: an
+# announcement running concurrently takes the lock, takes a hold and writes its
+# gate file. A hold taken between a glob outside the lock and the acquire would
+# not be in the list, so it would not be lifted -- and when the package is on
+# its way out, nothing is announced at it again.
+#
+# With no names given, every recorded hold is found by globbing and not by
+# asking UCI: this is the path the package's prerm and postinst take, and an
+# interface deleted from the configuration still has a flag in netifd that has
+# to be cleared before the thing that would clear it is uninstalled. The
+# configured interfaces follow them: see open_all_names.
+#
+# THE SWEEPER is stopped after the lifts and not before them, and only once
+# nothing is left holding a gate. It has to be stopped on this path at all
+# because it is a long-running shell script and a package upgrade replaces the
+# file underneath a running one, which a shell reading its script incrementally
+# does not survive. But it is the retrier: the one thing that comes back to an
+# interface netifd would not release. Such an interface still has its gate file
+# -- open keeps the record when the release did not go through -- and that is
+# the one state from which the hold can still be lifted. Both callers in the
+# Makefile discard this function's status, so with the sweeper stopped first a
+# lift that failed on the removal path would be silent, and the interface would
+# stay unavailable with the package that could clear it gone. Left alive, the
+# sweeper retries every tick, and the next announcement or the next postinst
+# finds it standing by. The glob is run again and the loop's own result is not
+# trusted, because "held" is the question that matters and
+# hysteria_dialgate_open is what answers it: it removes the file only where
+# netifd took the release.
+do_open() {
+	local config names all=0 rc=0
+
+	names="$*"
+	[ -n "$names" ] || all=1
+
+	if ! hysteria_dialgate_lock_acquire; then
+		log warn "could not take the dial gate lock; holds have not been lifted"
+		return 1
+	fi
+
+	hysteria_dialgate_uci_load
+
+	[ "$all" = 1 ] && names=$(open_all_names)
+
+	for config in $names; do
+		interface_is_ours "$config" || {
+			[ "$all" = 1 ] && continue
+			log warn "$config: not a hysteria interface and not holding a dial gate, so it is left alone"
+			rc=1
+			continue
+		}
+		hysteria_dialgate_open "$config" || {
+			log warn "$config: could not lift its dial gate"
+			rc=1
+		}
+	done
+
+	if [ "$all" = 1 ] && [ -z "$(hysteria_dialgate_held)" ]; then
+		watchdog_stop
+	fi
+
+	hysteria_dialgate_lock_release
+	return "$rc"
+}
+
+# ---------------------------------------------------------------------------
+
+action="$1"
+[ -n "$action" ] || usage
+shift
+
+case "$action" in
+apply) do_apply "$@" ;;
+open) do_open "$@" ;;
+ensure) do_ensure ;;
+watchdog) do_watchdog "$1" ;;
+*) usage ;;
+esac

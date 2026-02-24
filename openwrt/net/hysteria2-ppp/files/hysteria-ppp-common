@@ -1,0 +1,2247 @@
+#!/bin/sh
+# Shared by the two things that dial a link: hysteria-ppp-dial, which is the pty
+# command for the pppd netifd runs, and hysteria-ppp-link, which supervises the
+# rest. Sourced, never executed.
+#
+# What it provides is a claim pool over the configured servers. Every link is
+# identical -- there is no anchor, no "first" server, and no link whose loss
+# costs more than any other's -- and the pool is what makes that true: a dialer
+# takes whichever server is free rather than being assigned one.
+#
+# Why a pool rather than a fixed server per dialer. One pppd owns the network
+# device: it is the process that created the PPP unit, ppp->owner is set once at
+# creation and there is no ioctl to transfer it, so its death is necessarily a
+# full interface rebuild. That much is irreducible. What is not irreducible is
+# that pppd being tied to a particular server, and the pool is what unties it.
+# When its transport dies, its slot returns to the pool, the process stays alive
+# holding the bundle, and whichever supervisor is idle dials that server again as
+# an ordinary member link. Capacity comes back without the device ever going.
+
+# hysteria_claims_dir is the pool. One symlink per claimed slot, its target the
+# claimant's pid: symlink(2) is the claim, because it is atomic and publishes the
+# owner in the same step, so it needs no lock file, no flock, and no cleanup
+# beyond the unlink. Reaping a dead claim needs a lock of its own -- see
+# hysteria_claim_slot for why removal is not serialised by the symlink.
+hysteria_claims_dir() { echo "/var/run/hysteria-$1.claims"; }
+
+hysteria_slot_yaml()   { echo "/var/run/hysteria-$1-$2.yaml"; }
+hysteria_slot_status() { echo "/var/run/hysteria-$1-$2.status"; }
+
+# What a slot's state is made of, and why it is three files rather than one.
+#
+# .state is what the shell knows: which process holds the slot, whether that
+# process is the holder or a member, and where it is in the dial cycle.
+# .client is what the Hysteria client knows: whether its transport reached the
+# server at all, and what the far end said when it stopped.
+#
+# They are separate because they have two writers that cannot coordinate -- a
+# POSIX shell and a Go process, with no lock between them. One file would need
+# read-modify-write from both, and the interleaving that loses is the one that
+# matters: a supervisor rewriting "dialling" over the client's "up" a moment
+# after it was written leaves a carrying link displayed as down until the next
+# transition, which for a healthy link is never. Each writer owns a file
+# outright and the reader merges them.
+#
+# .lasterr is the third because it answers a question about the SERVER rather
+# than about whoever is currently dialling it. A failed link releases its slot
+# immediately and the spare supervisor claims that same server seconds later, so
+# a reason stored with the claim is gone before anyone could read it -- which is
+# precisely the case an operator is looking at the page to understand. It
+# survives the claim and is cleared only when that server next carries traffic,
+# or when the interface is torn down.
+hysteria_slot_state()   { echo "/var/run/hysteria-$1-$2.state"; }
+hysteria_slot_client()  { echo "/var/run/hysteria-$1-$2.client"; }
+hysteria_slot_lasterr() { echo "/var/run/hysteria-$1-$2.lasterr"; }
+
+# hysteria_slot_pppdlog is a member pppd's own stdout, kept in a file because the
+# bundle join verdict is in it and nowhere else.
+#
+# pppd announces "Link attached to <iface>" when a member joins and
+# "Couldn't create ppp interface <iface>: File exists" when the join is refused,
+# both through info(), and both on stdout -- nodetach leaves log_to_fd at 1, and
+# pppd does not pass its own fd 2 down that path. Neither line reaches the stderr
+# file. A member that authenticated and was then refused by the bundle is the
+# entire symptom of two things: a pppd that cannot join a bundle, and servers of
+# one bundle that do not end on the same LNS. This file is what lets the
+# supervisor standing over the member see it. hysteria.sh declines to probe for
+# the first cause, and this observation stands in for the probe.
+hysteria_slot_pppdlog() { echo "/var/run/hysteria-$1-$2.pppd.log"; }
+
+# hysteria_meta_file carries what a status reader needs to describe an interface
+# without opening anything else: the device name, whether it is bundling, and how
+# many slots there are.
+#
+# Deliberately not the .link env file, which holds all of that and the PPP
+# password, and is mode 600 for that reason. A reader that answers an
+# unprivileged status query should never have to open the file with the
+# credential in it, however careful it intends to be with what it prints.
+hysteria_meta_file() { echo "/var/run/hysteria-$1.meta"; }
+
+# hysteria_slot_mtu names where a slot's client records the link MRU its session
+# supports, which is the figure the next bring-up starts pppd with. The client
+# writes it at every session-up, also when it equals the configured MRU, and
+# removes it when the server reports no figure.
+#
+# Per slot, and read back as a minimum across slots, because a bundle's links can
+# reach their servers by different paths while pppd gives them all one MRU. Taking
+# the narrowest is the only figure every link can carry; taking the last writer's
+# would let a wide server undo a narrow one's finding on the next bring-up.
+#
+# Deliberately not cleared by hysteria_state_clear alongside .state and .client.
+# Those describe a session and are meaningless once it ends; this is a
+# measurement of the path, and its whole purpose is to outlive the session that
+# made it and configure the next one. /var/run is tmpfs, so a reboot still starts
+# from the configured value.
+#
+# The directory is a variable so that a suite can point every reader of this
+# file at a scratch directory with one assignment. Every installed program of
+# this package unsets the variable before it sources this file, so on a router
+# the directory is always /var/run.
+hysteria_slot_mtu() { echo "${HYSTERIA_TEST_RUN_DIR:-/var/run}/hysteria-$1-$2.mtu"; }
+
+# hysteria_slot_bytes echoes where a slot's client publishes what it has carried.
+#
+# Per slot because that is the only granularity at which the question has an
+# answer at all. The kernel keeps byte counters on the bundle unit and none on a
+# member channel -- no netdev, no /sys entry, no ioctl -- and a member pppd never
+# even computes its own, so the client process carrying the link is the only
+# thing on the router that can say what one server's share was.
+#
+# Cleared with the session, unlike .mtu beside it. That file is a measurement of
+# the path and its purpose is to outlive the session and configure the next one;
+# this describes traffic that a particular link carried, and a figure left behind
+# by a link that has gone would be read as the current one.
+hysteria_slot_bytes() { echo "/var/run/hysteria-$1-$2.bytes"; }
+
+# hysteria_slot_pins echoes where a slot's client records the host route it
+# installed to keep this router's own packets to its server out of the tunnel
+# those packets are supposed to be carrying. See hysteria_pins_sweep below for
+# what the file is for; this is only its name.
+#
+# Per slot, like everything else here, and for a reason that is not merely
+# symmetry: the claim pool guarantees one live client per slot, so each of these
+# files has exactly one writer for as long as it matters. A single ledger for the
+# whole interface would have N clients appending to it and a sweep rewriting it
+# underneath them, which is a lock and a rewrite race in exchange for nothing.
+#
+# The directory is a variable because the sweep finds these files with a glob,
+# so a test cannot redirect them by overriding this function alone. It is never
+# set in production.
+hysteria_slot_pins() { echo "${HYSTERIA_TEST_RUN_DIR:-/var/run}/hysteria-$1-$2.pins"; }
+
+# hysteria_slot_backoff holds per-slot retry backoff or degraded-link
+# quarantine across supervisor claims, so an idle spare supervisor does not
+# immediately claim and redial a slot that just failed.
+hysteria_slot_backoff() { echo "${HYSTERIA_TEST_RUN_DIR:-/var/run}/hysteria-$1-$2.backoff"; }
+
+# The smallest MTU an interface must have before IPv6 can run on it (RFC 8200
+# section 5), and the octets the Multilink PPP header takes from a link: the
+# interface MTU of a bundle is its link MRU less this figure.
+HYSTERIA_IPV6_MIN_MTU=1280
+HYSTERIA_MP_OVERHEAD=6
+
+# How many servers one interface will bundle. It bounds every loop over slots
+# that has to run without knowing the configuration that wrote the files it
+# visits: the cleanup in hysteria_links_stop and hysteria_mtu_sweep below.
+HYSTERIA_MAX_LINKS=16
+
+# Go runtime memory tuning for OpenWrt client processes. Each link in a
+# Multilink PPP bundle runs its own Go process, so keeping GC tight and
+# bounding runtime memory prevents multi-link bundles from exhausting RAM
+# on embedded routers.
+HYSTERIA_CLIENT_GOGC=20
+HYSTERIA_CLIENT_GOMEMLIMIT=12MiB
+
+# hysteria_mem_total_kb echoes the router's MemTotal from /proc/meminfo in KiB,
+# or fails when unreadable. Defined as a function so tests can override it.
+hysteria_mem_total_kb() {
+	local key val _
+	[ -r /proc/meminfo ] || return 1
+	while read -r key val _; do
+		if [ "$key" = "MemTotal:" ]; then
+			case "$val" in
+			"" | *[!0-9]* | 0*) return 1 ;;
+			esac
+			printf '%s\n' "$val"
+			return 0
+		fi
+	done < /proc/meminfo
+	return 1
+}
+
+# hysteria_valid_max_links succeeds for empty, 0, auto (case-insensitive), or a
+# decimal integer in 1..HYSTERIA_MAX_LINKS.
+hysteria_valid_max_links() {
+	case "$1" in
+	"" | 0 | [aA][uU][tT][oO]) return 0 ;;
+	*[!0-9]* | 0* | ???*) return 1 ;;
+	esac
+	[ "$1" -ge 1 ] && [ "$1" -le "$HYSTERIA_MAX_LINKS" ]
+}
+
+# hysteria_effective_max_links prints the active link ceiling (1..HYSTERIA_MAX_LINKS)
+# for option max_links. When unset, 0, or auto, it scales with MemTotal using
+# even tiers so dual-transport bundles pair UDP and Fake-TCP cleanly:
+#   <100 MiB  -> 2  (64 MB routers)
+#   <200 MiB  -> 4  (128 MB routers)
+#   <400 MiB  -> 8  (256 MB routers)
+#   >=400 MiB -> 16 (512 MB+ routers)
+# Fails open to HYSTERIA_MAX_LINKS when /proc/meminfo cannot be read.
+hysteria_effective_max_links() {
+	local raw="$1" mem_kb mem_mb
+	case "$raw" in
+	"" | 0 | [aA][uU][tT][oO])
+		if ! mem_kb=$(hysteria_mem_total_kb); then
+			echo "$HYSTERIA_MAX_LINKS"
+			return 0
+		fi
+		mem_mb=$((mem_kb / 1024))
+		if [ "$mem_mb" -ge 400 ]; then
+			echo "$HYSTERIA_MAX_LINKS"
+		elif [ "$mem_mb" -ge 200 ]; then
+			echo 8
+		elif [ "$mem_mb" -ge 100 ]; then
+			echo 4
+		else
+			echo 2
+		fi
+		return 0
+		;;
+	esac
+	if hysteria_valid_max_links "$raw"; then
+		echo "$raw"
+		return 0
+	fi
+	echo "$HYSTERIA_MAX_LINKS"
+}
+
+# A function so that a suite can record what the sweep below says and keep it
+# out of syslog.
+hysteria_mtu_log() {
+	logger -t hysteria -p "daemon.$1" "$2"
+}
+
+# hysteria_private_file makes an empty file that only its owner can read, for
+# content that holds a credential or a key.
+#
+# The umask is set before the file exists, so there is no moment at which the
+# file has a wider mode, and a file of that name that is already there is
+# removed first so that its mode and content cannot stay. The subshell keeps the
+# umask of the calling shell as it was.
+hysteria_private_file() {
+	( umask 077; rm -f "$1"; true 2>/dev/null > "$1" ) && chmod 600 "$1" 2>/dev/null
+}
+
+# hysteria_mtu_key echoes the identity of one client configuration: the first 16
+# hexadecimal characters of the MD5 of the YAML file given. It echoes nothing
+# and fails when the file cannot be read or no such figure comes out.
+#
+# The launchers give it to the client as HYSTERIA_PPP_MTU_KEY, the client copies
+# it into the learned-MTU file, and the readers below accept a file only when
+# its key is the key of the YAML the slot has now. A figure that a client of an
+# earlier configuration wrote for a slot that has since been given another
+# server is thus never applied.
+#
+# It writes nothing to standard error: the dialer calls it while that
+# descriptor can still be the pty that carries PPP frames.
+hysteria_mtu_key() {
+	local key
+
+	[ -r "$1" ] || return 1
+	key=$(md5sum 2>/dev/null < "$1" | cut -c1-16)
+	case "$key" in
+	*[!0-9a-f]*) return 1 ;;
+	esac
+	[ "${#key}" -eq 16 ] || return 1
+	printf '%s\n' "$key"
+}
+
+# hysteria_mtu_check reads one learned-MTU file and says whether its figure can
+# be used: <file> <configured MRU> <YAML of the slot>.
+#
+# The file is key=value lines: mtu (the link MRU to start pppd with), for (the
+# configured MRU it was measured against), key (see hysteria_mtu_key) and,
+# optionally, path (the largest MRU whose frames cross the path in one datagram,
+# written only when it is below mtu). Other keys are ignored.
+#
+# Status 0: the figure is in HY_MTU_MTU, and the path figure, when the file
+# has a usable one, in HY_MTU_PATH. The path figure takes no part in the
+# decision.
+# Status 1: there is no file.
+# Status 2: the file does not belong to this configuration, and
+# HY_MTU_REJECT says why: the YAML cannot be read, the key is absent or is
+# another one, or "for" is not the configured MRU. A figure measured against
+# another configuration says nothing about this one, so such a file is one for
+# hysteria_mtu_sweep to remove.
+# Status 3: the file belongs to this configuration and its figure is not a
+# number from 576, the smallest MRU that PPP allows, to the configured MRU.
+# The figure decides what the interface comes up with, so it is never taken
+# above the configured value.
+hysteria_mtu_check() {
+	local file="$1" configured="$2" yaml="$3"
+	local key value want mtu="" against="" have="" path=""
+
+	HY_MTU_MTU="" HY_MTU_PATH="" HY_MTU_REJECT=""
+	[ -f "$file" ] || return 1
+	while IFS='=' read -r key value; do
+		case "$key" in
+		mtu) mtu="$value" ;;
+		for) against="$value" ;;
+		key) have="$value" ;;
+		path) path="$value" ;;
+		esac
+	done 2>/dev/null < "$file"
+
+	if ! want=$(hysteria_mtu_key "$yaml"); then
+		HY_MTU_REJECT="the client configuration of the slot cannot be read"
+		return 2
+	fi
+	if [ -z "$have" ]; then
+		HY_MTU_REJECT="it has no key"
+		return 2
+	fi
+	if [ "$have" != "$want" ]; then
+		HY_MTU_REJECT="it was written for another client configuration"
+		return 2
+	fi
+	if [ "$against" != "$configured" ]; then
+		HY_MTU_REJECT="it was not measured against the configured MRU $configured"
+		return 2
+	fi
+
+	case "$mtu" in
+	"" | *[!0-9]* | 0*)
+		HY_MTU_REJECT="its figure is not a decimal number"
+		return 3
+		;;
+	esac
+	if [ "${#mtu}" -gt 5 ] || [ "$mtu" -lt 576 ] || ! [ "$mtu" -le "$configured" ] 2>/dev/null; then
+		HY_MTU_REJECT="its figure is not in the range 576 to $configured"
+		return 3
+	fi
+	HY_MTU_MTU="$mtu"
+
+	case "$path" in
+	"" | *[!0-9]* | 0*) return 0 ;;
+	esac
+	if [ "${#path}" -le 5 ] && [ "$path" -gt 0 ] && [ "$path" -lt "$mtu" ]; then
+		HY_MTU_PATH="$path"
+	fi
+	return 0
+}
+
+# hysteria_learned_mru works out the link MRU pppd is started with: the
+# configured one, or the smallest figure a slot's last session recorded when
+# that is smaller. Arguments: <interface> <configured MRU> <slot count> and, for
+# an interface whose client configuration is a file of the operator's, the path
+# of that file.
+#
+# The answer is left in variables and nothing is printed, because there are
+# three of them and a caller must not need a subshell to get one:
+#
+#   HYSTERIA_LEARNED_MRU    the link MRU. Empty, with status 1, when the
+#                           configured MRU or the slot count is not a number.
+#   HYSTERIA_LEARNED_SLOT   the slot whose figure is the answer. Empty when no
+#                           stored figure is below the configured MRU.
+#   HYSTERIA_LEARNED_PATHS  " <slot>=<path figure>" for each slot whose file
+#                           has one, for the status reader. Not used for the
+#                           answer.
+#
+# This exists because pppd is the parent of the client: its MRU came off a
+# command line built before the client existed, and no figure the client
+# learns can reach it in that session. The figure has to outlive a link and
+# configure the next one.
+#
+# Each slot's file is named exactly, from hysteria_slot_mtu, and never found
+# with a pattern: a pattern over "hysteria-<interface>-*" also matches the files
+# of an interface whose name starts with this one's name and a "-".
+#
+# The figure is never above the configured MRU, and hysteria_mtu_check says
+# which files are used at all.
+hysteria_learned_mru() {
+	local config="$1" configured="$2" count="$3" yaml="$4"
+	local n=1 y
+
+	HYSTERIA_LEARNED_MRU="" HYSTERIA_LEARNED_SLOT="" HYSTERIA_LEARNED_PATHS=""
+	case "$configured" in
+	"" | *[!0-9]* | 0* | ??????*) return 1 ;;
+	esac
+	case "$count" in
+	"" | *[!0-9]* | ???*) return 1 ;;
+	esac
+	[ "$count" -le "$HYSTERIA_MAX_LINKS" ] || count=$HYSTERIA_MAX_LINKS
+
+	HYSTERIA_LEARNED_MRU="$configured"
+	while [ "$n" -le "$count" ]; do
+		y="$yaml"
+		[ -n "$y" ] || y=$(hysteria_slot_yaml "$config" "$n")
+		if hysteria_mtu_check "$(hysteria_slot_mtu "$config" "$n")" "$configured" "$y"; then
+			if [ "$HY_MTU_MTU" -lt "$HYSTERIA_LEARNED_MRU" ]; then
+				HYSTERIA_LEARNED_MRU="$HY_MTU_MTU"
+				HYSTERIA_LEARNED_SLOT="$n"
+			fi
+			if [ -n "$HY_MTU_PATH" ]; then
+				HYSTERIA_LEARNED_PATHS="$HYSTERIA_LEARNED_PATHS $n=$HY_MTU_PATH"
+			fi
+		fi
+		n=$((n + 1))
+	done
+	return 0
+}
+
+# hysteria_mtu_sweep removes the learned-MTU files that must not restrict this
+# configuration: <interface> <configured MRU> <slot count> and the same optional
+# file as hysteria_learned_mru. The protocol handler runs it at setup, before
+# it reads the figures.
+#
+# A file goes, with the temporary file its writer may have left beside it, when
+# its slot is above the slot count or when hysteria_mtu_check says that it does
+# not belong to this configuration. Each removal is one line at daemon.notice
+# with the reason. A file that belongs to the configuration stays, also when its
+# figure cannot be used: the next session of that slot writes it again.
+#
+# Every slot up to HYSTERIA_MAX_LINKS is visited by its exact name, for the
+# reason hysteria_learned_mru gives, and because the configuration that wrote a
+# file can have had more servers than this one.
+hysteria_mtu_sweep() {
+	local config="$1" configured="$2" count="$3" yaml="$4"
+	local n=1 file y reason
+
+	case "$count" in
+	"" | *[!0-9]* | ???*) return 1 ;;
+	esac
+
+	while [ "$n" -le "$HYSTERIA_MAX_LINKS" ]; do
+		file=$(hysteria_slot_mtu "$config" "$n")
+		reason=""
+		if [ "$n" -gt "$count" ]; then
+			if [ -f "$file" ]; then
+				reason="the slot is not configured"
+			else
+				rm -f "$file.tmp"
+			fi
+		else
+			y="$yaml"
+			[ -n "$y" ] || y=$(hysteria_slot_yaml "$config" "$n")
+			hysteria_mtu_check "$file" "$configured" "$y"
+			if [ "$?" = 2 ]; then
+				reason="$HY_MTU_REJECT"
+			fi
+		fi
+		if [ -n "$reason" ]; then
+			rm -f "$file" "$file.tmp"
+			hysteria_mtu_log notice \
+				"$config: the stored link MRU of slot $n is discarded: $reason"
+		fi
+		n=$((n + 1))
+	done
+	return 0
+}
+
+# hysteria_ipv6_mtu_state decides whether the interface that a link MRU gives is
+# large enough for IPv6: <link MRU> <1 for a bundle> <the ipv6 option of the
+# interface>.
+#
+# A single link gives an interface MTU equal to the link MRU, so IPv6 needs a
+# link MRU of 1280. A bundle gives the link MRU less the Multilink header, so
+# it needs 1286. The answer is in three variables:
+#
+#   HYSTERIA_IPV6_STATE   off        the operator set the ipv6 option to 0
+#                         too_small  the link MRU is below the need
+#                         ok         the link MRU is large enough
+#   HYSTERIA_IPV6_NEED    the link MRU that IPv6 needs on this interface
+#   HYSTERIA_DEV_MTU      the interface MTU that the link MRU gives
+#
+# A link MRU that is not a number gives status 1 and three empty variables: the
+# state is then not known, and a caller must not record one. The link MRU is
+# only read here. Nothing raises it.
+hysteria_ipv6_mtu_state() {
+	local link_mru="$1" use_mp="$2" ipv6_opt="$3"
+
+	HYSTERIA_IPV6_STATE="" HYSTERIA_IPV6_NEED="" HYSTERIA_DEV_MTU=""
+	case "$link_mru" in
+	"" | *[!0-9]* | 0* | ??????*) return 1 ;;
+	esac
+
+	if [ "$use_mp" = 1 ]; then
+		HYSTERIA_IPV6_NEED=$((HYSTERIA_IPV6_MIN_MTU + HYSTERIA_MP_OVERHEAD))
+		HYSTERIA_DEV_MTU=$((link_mru - HYSTERIA_MP_OVERHEAD))
+	else
+		HYSTERIA_IPV6_NEED=$HYSTERIA_IPV6_MIN_MTU
+		HYSTERIA_DEV_MTU=$link_mru
+	fi
+
+	if [ "$ipv6_opt" = 0 ]; then
+		HYSTERIA_IPV6_STATE=off
+	elif [ "$link_mru" -lt "$HYSTERIA_IPV6_NEED" ]; then
+		HYSTERIA_IPV6_STATE=too_small
+	else
+		HYSTERIA_IPV6_STATE=ok
+	fi
+	return 0
+}
+
+# These two live here rather than in hysteria.sh because the status reader needs
+# them and does not source a netifd protocol handler to get them. The gate is
+# also the only evidence a reader has that the peer accepted Multilink PPP at
+# all -- pppd exports BUNDLE solely where it created or joined a bundle, and
+# hysteria-ppp-up writes this file from exactly that place.
+hysteria_gate_file() { echo "/var/run/hysteria-$1.bundle"; }
+hysteria_sup_pid()   { echo "/var/run/hysteria-$1-sup$2.pid"; }
+
+# Seconds since boot, as an integer. The monotonic clock is the only usable one
+# here: a router's wall clock is 1970 until NTP lands and then jumps years
+# forward, which would turn every link that came up before the sync into one
+# with a fifty-year uptime.
+#
+# 2>/dev/null is before the input redirect. The shell handles the redirections
+# in order, so with the guard after it the "cannot open" message of the shell
+# reaches the real stderr.
+hysteria_uptime() {
+	local up
+	read -r up _ 2>/dev/null < /proc/uptime || return 1
+	echo "${up%.*}"
+}
+
+# hysteria_holder_err is where the holder's client writes its stderr.
+#
+# A member's stderr is captured by its supervisor, which outlives its pppd and
+# replays it. The holder has no supervisor: its client is pppd's pty child and
+# dies with it, so the only thing that can read this back is the protocol
+# handler's own teardown -- which is why this is a file per interface rather
+# than per attempt, and why teardown removes it rather than the writer.
+hysteria_holder_err() { echo "/var/run/hysteria-$1.err"; }
+
+# hysteria_rotor_file remembers where the next scan should start.
+#
+# Deliberately not inside the claims directory: that is emptied at every setup,
+# and the case this exists for is exactly the one where setup runs again and
+# again. It is only a hint -- a lost or garbled write costs one repeated first
+# choice and nothing else.
+hysteria_rotor_file() { echo "/var/run/hysteria-$1.rotor"; }
+
+# hysteria_floor_file records holder bring-up failures across one candidate
+# cycle so that when every server is refused by the admission check, the next
+# setup brings up the least-bad candidate fail-open instead of looping with no
+# link. Kept outside the claims directory for the same reason as .rotor above,
+# and cleared whenever a session comes up.
+hysteria_floor_file() { echo "${HYSTERIA_TEST_RUN_DIR:-/var/run}/hysteria-$1.floor"; }
+HYSTERIA_FLOOR_TTL=300
+
+# The three paths the connectivity dial gate owns. The gate itself lives in
+# hysteria2-ppp-dialgatelib; only the names are here, because netifd sources this
+# file for every interface it sets up and a status reader has to be able to say
+# an interface is being held without sourcing the gate.
+#
+# All take their directory from HYSTERIA_TEST_RUN_DIR the way hysteria_slot_pins
+# above does, and for the same reason: the sweeper finds held interfaces
+# by globbing the directory, so a test cannot redirect it by overriding the
+# function the way tests/status.sh does for every other path here. Every
+# installed program of this package unsets that variable before it sources this
+# file, so on a router the directory is always /var/run.
+#
+# hysteria_dialgate_file records one hold: which uplink the interface is waiting
+# on, and when. Its presence IS half the hold -- netifd's "available" flag is the
+# other half -- and the sweeper reconciles the two rather than trusting either
+# alone. A hold recorded here with the flag never cleared is harmless; the flag
+# cleared with nothing recorded here is the state nothing could ever undo, which
+# is why the writer creates this file first and removes it last.
+hysteria_dialgate_file() { echo "${HYSTERIA_TEST_RUN_DIR:-/var/run}/hysteria-$1.dialgate"; }
+
+# The lock every gate decision is taken under. One per router rather than one per
+# interface, because a verdict for a second uplink touches the same interfaces.
+#
+# The hotplug file starts "apply" in the background and returns, so the apply of
+# one announcement can still run when the next one starts, and the sweeper and
+# "open" run at the same time as both. See hysteria_dialgate_lock_acquire for
+# the interleaving that costs an interface.
+hysteria_dialgate_lock() { echo "${HYSTERIA_TEST_RUN_DIR:-/var/run}/hysteria-dialgate.lock"; }
+
+# hysteria_dialgate_wait_file is the record of one protocol handler that is
+# waiting for a verdict before it dials. A file of its own and never the hold
+# record: the sweeper drops a hold record whenever netifd reports the interface
+# available, and an interface in setup is available.
+#
+# Four lines, key=value, written by hysteria_dialgate_wait in the gate library
+# and by nothing else:
+#
+#   pid=<pid of the handler shell that waits>
+#   uplink=<the governing uplink, empty for the rollup>
+#   state=<the last verdict read, empty when none could be read>
+#   since=<uptime second at which the wait began, empty when it is unknown>
+#
+# A reader must not trust the file's presence. netifd ends a setup script with
+# SIGTERM and then SIGKILL, and a killed shell removes nothing, so the reader's
+# test is hysteria_dialgate_wait_live in the gate library. The handler's
+# teardown removes a record that was left that way, which is why the name is
+# here: teardown does not source the gate.
+hysteria_dialgate_wait_file() { echo "${HYSTERIA_TEST_RUN_DIR:-/var/run}/hysteria-$1.dialwait"; }
+
+# How often the sweeper reconciles with netifd, and how often the protocol
+# handler's own wait looks again. One cadence, deliberately: a second timer would
+# be a second thing to get wrong, and the tick rate changes only how quickly a
+# decision is noticed and never what the decision is.
+#
+# It is here, beside the paths above, because the gate library and the gate's
+# front end both read it: the library sources this file, and the front end
+# sources the library.
+HYSTERIA_DIALGATE_TICK=3
+
+# hysteria_claim_slot claims a free slot in 1..count and echoes its number, or
+# fails when every slot is taken.
+#
+# A claim is a symlink whose target is the claimant's pid. symlink(2) fails with
+# EEXIST if the name is taken, so creating the claim and recording its owner are
+# a SINGLE atomic step. Doing it as mkdir-then-write-a-pid-file instead leaves a
+# window in which the claim exists with no owner, and a second claimant arriving
+# there reads no pid, calls the slot abandoned, and takes one that was just won.
+#
+# Reaping needs a second lock, and this is the part that is easy to get wrong.
+# The symlink serialises creation but NOT removal: two claimants that both read
+# the same dead pid interleave as rm(A), ln(A) wins, rm(B) deletes A's live
+# claim, ln(B) wins -- and both return the same slot, so two pppd dial one
+# concentrator under one account. The mkdir below picks exactly one reaper; the
+# losers move on rather than racing. Covered by tests/claim-pool.sh, which seeds
+# every slot with a dead owner precisely to exercise this path.
+#
+# The scan starts at a rotating offset. Without that the dialer -- the only
+# claimant that can run before a bundle exists, since every supervisor is gated
+# on one -- takes slot 1 every time, and a first server that is simply down
+# holds the interface at zero links while every other concentrator sits idle.
+# That would put the anchor back, just relocated from "the first pppd's server"
+# to "slot 1".
+#
+# Callers use it as "SLOT=$(hysteria_claim_slot ...)", which runs it in a
+# subshell -- and the pid it records is still the right one. POSIX specifies $$
+# as the process id of the *invoking* shell, not of the subshell evaluating the
+# substitution. Verified against dash and bash; ash follows the same rule.
+# _hysteria_slot_live reports whether slot $2 in claims dir $1 is still held by
+# either a live claimant/pppd ($dir/$n) or a live supervisor ($dir/$n.sup)
+# finishing post-exit diagnostics and backoff recording.
+_hysteria_slot_live() {
+	local dir="$1" n="$2" holder sup
+
+	holder=$(readlink "$dir/$n" 2>/dev/null)
+	if [ -n "$holder" ] && kill -0 "$holder" 2>/dev/null; then
+		return 0
+	fi
+	sup=$(readlink "$dir/$n.sup" 2>/dev/null)
+	if [ -n "$sup" ] && kill -0 "$sup" 2>/dev/null; then
+		return 0
+	fi
+	return 1
+}
+
+# _hysteria_try_lock_slot attempts to claim or reap one specific slot $3 of
+# interface $1 (out of $2 slots), updating rotor $4 on success.
+_hysteria_try_lock_slot() {
+	local config="$1" count="$2" n="$3" rotor="$4" dir="$5"
+
+	if [ ! -L "$dir/$n.sup" ] && ln -s "$$" "$dir/$n" 2>/dev/null; then
+		echo $((n % count)) > "$rotor" 2>/dev/null
+		echo "$n"
+		return 0
+	fi
+
+	if ! _hysteria_slot_live "$dir" "$n"; then
+		if mkdir "$dir/$n.reap" 2>/dev/null; then
+			if ! _hysteria_slot_live "$dir" "$n"; then
+				rm -f "$dir/$n" "$dir/$n.sup"
+				if ln -s "$$" "$dir/$n" 2>/dev/null; then
+					rmdir "$dir/$n.reap" 2>/dev/null
+					echo $((n % count)) > "$rotor" 2>/dev/null
+					echo "$n"
+					return 0
+				fi
+			fi
+			rmdir "$dir/$n.reap" 2>/dev/null
+		fi
+	fi
+	return 1
+}
+
+# hysteria_backoff_active succeeds (0) when slot $2 of interface $1 is still
+# within its per-slot backoff or quarantine window, setting HY_BACKOFF_UNTIL.
+hysteria_backoff_active() {
+	local file key value until="" now
+
+	HY_BACKOFF_UNTIL=""
+	file=$(hysteria_slot_backoff "$1" "$2")
+	[ -r "$file" ] || return 1
+	while IFS='=' read -r key value; do
+		case "$key" in
+		until) until="$value" ;;
+		esac
+	done 2>/dev/null < "$file"
+	case "$until" in
+	"" | *[!0-9]*) return 1 ;;
+	esac
+	now=$(hysteria_uptime) || return 1
+	case "$now" in
+	"" | *[!0-9]*) return 1 ;;
+	esac
+	if [ "$now" -lt "$until" ]; then
+		HY_BACKOFF_UNTIL="$until"
+		return 0
+	fi
+	return 1
+}
+
+hysteria_backoff_clear() {
+	[ -n "$2" ] || return 0
+	rm -f "$(hysteria_slot_backoff "$1" "$2")"
+	return 0
+}
+
+# hysteria_backoff_record records per-slot retry backoff or degraded-link
+# quarantine before a failed slot is released back to the pool.
+#
+#   LINK_DEGRADED / MLPPP_JOIN_REFUSED / AUTH_TOPEER_FAILED:
+#     quarantine ladder 60s -> 180s -> 600s
+#   AUTH_FAILED / NO_ROUTE: 600s hold-off
+#   all other transient failures: 2s -> 4s -> 8s -> 16s -> 30s
+hysteria_backoff_record() {
+	local config="$1" slot="$2" reason="$3"
+	local file tmp now prev_step=0 prev_kind="" key value step kind until
+
+	[ -n "$slot" ] || return 0
+	now=$(hysteria_uptime) || return 0
+	case "$now" in
+	"" | *[!0-9]*) return 0 ;;
+	esac
+
+	file=$(hysteria_slot_backoff "$config" "$slot")
+	if [ -r "$file" ]; then
+		while IFS='=' read -r key value; do
+			case "$key" in
+			step) prev_step="$value" ;;
+			kind) prev_kind="$value" ;;
+			esac
+		done 2>/dev/null < "$file"
+	fi
+	case "$prev_step" in
+	"" | *[!0-9]*) prev_step=0 ;;
+	esac
+
+	case "$reason" in
+	LINK_DEGRADED | MLPPP_JOIN_REFUSED | AUTH_TOPEER_FAILED)
+		kind=quarantine
+		if [ "$prev_kind" != quarantine ] || [ "$prev_step" -lt 60 ]; then
+			step=60
+		elif [ "$prev_step" -lt 180 ]; then
+			step=180
+		else
+			step=600
+		fi
+		;;
+	AUTH_FAILED | NO_ROUTE)
+		kind=quarantine
+		step=600
+		;;
+	*)
+		kind=backoff
+		if [ "$prev_kind" != backoff ] || [ "$prev_step" -le 0 ]; then
+			step=2
+		else
+			step=$((prev_step * 2))
+			[ "$step" -le 30 ] || step=30
+		fi
+		;;
+	esac
+
+	until=$((now + step))
+	tmp="$file.$$"
+	rm -f "$tmp"
+	{
+		printf 'until=%s\n' "$until"
+		printf 'step=%s\n' "$step"
+		printf 'kind=%s\n' "$kind"
+	} > "$tmp" 2>/dev/null || {
+		rm -f "$tmp"
+		return 1
+	}
+	mv -f "$tmp" "$file" 2>/dev/null || {
+		rm -f "$tmp"
+		return 1
+	}
+	return 0
+}
+
+hysteria_floor_clear() {
+	[ -n "$1" ] || return 0
+	rm -f "$(hysteria_floor_file "$1")"
+	return 0
+}
+
+# _hysteria_floor_score extracts the received probe frame count from a
+# LINK_DEGRADED detail string ("... down=<received>/<count> ..."), returning 0
+# when absent or malformed.
+_hysteria_floor_score() {
+	local detail="$1" rest num
+
+	case "$detail" in
+	*"down="[0-9]*"/"*)
+		rest="${detail#*down=}"
+		num="${rest%%/*}"
+		case "$num" in
+		"" | *[!0-9]*) echo 0 ;;
+		*) echo "$num" ;;
+		esac
+		;;
+	*)
+		echo 0
+		;;
+	esac
+}
+
+# hysteria_floor_seen succeeds (0) when server key $2 of interface $1 already
+# has an unexpired failure recorded in the current holder bring-up cycle.
+hysteria_floor_seen() {
+	local config="$1" want="$2"
+	local file now tab at srv reason score detail
+
+	[ -n "$config" ] && [ -n "$want" ] || return 1
+	file=$(hysteria_floor_file "$config")
+	[ -r "$file" ] || return 1
+	now=$(hysteria_uptime) || now=""
+	tab=$(printf '\t')
+
+	while IFS="$tab" read -r at srv reason score detail; do
+		[ -n "$srv" ] || continue
+		if [ -n "$now" ]; then
+			case "$at" in
+			"" | *[!0-9]*) continue ;;
+			esac
+			[ $((now - at)) -le "$HYSTERIA_FLOOR_TTL" ] || continue
+		fi
+		if [ "$srv" = "$want" ]; then
+			return 0
+		fi
+	done 2>/dev/null < "$file"
+	return 1
+}
+
+# hysteria_floor_record records one failed holder bring-up attempt against
+# server key $2 with reason $3 and detail $4, replacing any earlier record for
+# the same server and pruning expired entries.
+hysteria_floor_record() {
+	local config="$1" srv="$2" reason="$3" detail="$4"
+	local file tmp now tab score clean_srv clean_reason clean_detail
+	local at e_srv e_reason e_score e_detail
+
+	[ -n "$config" ] && [ -n "$srv" ] && [ -n "$reason" ] || return 0
+	now=$(hysteria_uptime) || now=""
+	case "$now" in
+	*[!0-9]*) now="" ;;
+	esac
+
+	tab=$(printf '\t')
+	clean_srv=$(printf '%s' "$srv" | tr '\t\r\n' '   ')
+	clean_reason=$(printf '%s' "$reason" | tr '\t\r\n' '   ')
+	clean_detail=$(printf '%s' "$detail" | tr '\t\r\n' '   ')
+	if [ "$clean_reason" = LINK_DEGRADED ]; then
+		score=$(_hysteria_floor_score "$clean_detail")
+	else
+		score=-1
+	fi
+
+	file=$(hysteria_floor_file "$config")
+	tmp="$file.$$"
+	rm -f "$tmp"
+	{
+		if [ -r "$file" ]; then
+			while IFS="$tab" read -r at e_srv e_reason e_score e_detail; do
+				[ -n "$e_srv" ] || continue
+				if [ -n "$now" ] && [ -n "$at" ]; then
+					case "$at" in
+					*[!0-9]*) continue ;;
+					esac
+					[ "$at" -eq 0 ] || [ $((now - at)) -le "$HYSTERIA_FLOOR_TTL" ] || continue
+				fi
+				[ "$e_srv" != "$clean_srv" ] || continue
+				printf '%s\t%s\t%s\t%s\t%s\n' "$at" "$e_srv" "$e_reason" "$e_score" "$e_detail"
+			done 2>/dev/null < "$file"
+		fi
+		printf '%s\t%s\t%s\t%s\t%s\n' "${now:-0}" "$clean_srv" "$clean_reason" "$score" "$clean_detail"
+	} > "$tmp" 2>/dev/null || {
+		rm -f "$tmp"
+		return 1
+	}
+	mv -f "$tmp" "$file" 2>/dev/null || {
+		rm -f "$tmp"
+		return 1
+	}
+	return 0
+}
+
+# hysteria_floor_harvest inspects the holder slot before teardown wipes per-slot
+# files, exposing HY_HOLDER_REASON and HY_HOLDER_DETAIL for teardown logging and
+# recording failed holder bring-ups into .floor (or clearing .floor when a
+# session actually came up).
+hysteria_floor_harvest() {
+	local config="$1"
+	local holder_slot="" n=1 stfile key value role=""
+	local clfile cl_state="" cl_reason="" cl_detail=""
+	local srv="" metafile meta_cfg=""
+
+	HY_HOLDER_REASON=""
+	HY_HOLDER_DETAIL=""
+	[ -n "$config" ] || return 0
+
+	if [ -f "$(hysteria_gate_file "$config")" ]; then
+		hysteria_floor_clear "$config"
+		return 0
+	fi
+
+	while [ "$n" -le "$HYSTERIA_MAX_LINKS" ]; do
+		stfile=$(hysteria_slot_state "$config" "$n")
+		if [ -r "$stfile" ]; then
+			role=""
+			while IFS='=' read -r key value; do
+				case "$key" in
+				role) role="$value" ;;
+				esac
+			done 2>/dev/null < "$stfile"
+			if [ "$role" = holder ]; then
+				holder_slot="$n"
+				break
+			fi
+		fi
+		n=$((n + 1))
+	done
+	if [ -z "$holder_slot" ] && [ -r "$(hysteria_slot_client "$config" 1)" ]; then
+		holder_slot=1
+	fi
+	[ -n "$holder_slot" ] || return 0
+
+	clfile=$(hysteria_slot_client "$config" "$holder_slot")
+	if [ -r "$clfile" ]; then
+		while IFS='=' read -r key value; do
+			case "$key" in
+			state) cl_state="$value" ;;
+			reason) cl_reason="$value" ;;
+			detail) cl_detail="$value" ;;
+			esac
+		done 2>/dev/null < "$clfile"
+	fi
+	HY_HOLDER_REASON="$cl_reason"
+	HY_HOLDER_DETAIL="$cl_detail"
+
+	if [ "$cl_state" = up ] || [ -s "$(hysteria_slot_bytes "$config" "$holder_slot")" ]; then
+		hysteria_floor_clear "$config"
+		return 0
+	fi
+	[ "$cl_state" = down ] || return 0
+
+	case "$cl_reason" in
+	AUTH_FAILED | NO_ROUTE)
+		hysteria_floor_clear "$config"
+		return 0
+		;;
+	"")
+		cl_reason="LINK_DOWN"
+		;;
+	esac
+
+	srv=$(hysteria_server_of "$config" "$holder_slot")
+	if [ -z "$srv" ]; then
+		metafile=$(hysteria_meta_file "$config")
+		if [ -r "$metafile" ]; then
+			while IFS='=' read -r key value; do
+				case "$key" in
+				config_file) meta_cfg="$value" ;;
+				esac
+			done 2>/dev/null < "$metafile"
+		fi
+		srv="config:${meta_cfg:-1}"
+	fi
+
+	hysteria_floor_record "$config" "$srv" "$cl_reason" "$cl_detail"
+	return 0
+}
+
+# hysteria_floor_pick checks whether every candidate in 1..$2 has already failed
+# during the current holder bring-up cycle with at least one LINK_DEGRADED
+# refusal. When true, it consumes .floor, selects the least-bad refused slot
+# (highest received probe frame count) into HY_FLOOR_SLOT / HY_FLOOR_SERVER /
+# HY_FLOOR_REASON / HY_FLOOR_DETAIL, and returns 0 so setup brings it up
+# fail-open.
+hysteria_floor_pick() {
+	local config="$1" count="$2" config_file="$3"
+	local file now tab n=1 srv found
+	local at e_srv e_reason e_score e_detail
+	local has_degraded=0 best_slot="" best_server="" best_reason="" best_detail="" best_score=-1
+
+	HY_FLOOR_SLOT=""
+	HY_FLOOR_SERVER=""
+	HY_FLOOR_REASON=""
+	HY_FLOOR_DETAIL=""
+
+	[ -n "$config" ] && [ -n "$count" ] && [ "$count" -ge 1 ] 2>/dev/null || return 1
+	file=$(hysteria_floor_file "$config")
+	[ -r "$file" ] || return 1
+	now=$(hysteria_uptime) || now=""
+	case "$now" in
+	*[!0-9]*) now="" ;;
+	esac
+	tab=$(printf '\t')
+
+	while [ "$n" -le "$count" ]; do
+		srv=$(hysteria_server_of "$config" "$n")
+		[ -n "$srv" ] || srv="config:${config_file:-1}"
+		srv=$(printf '%s' "$srv" | tr '\t\r\n' '   ')
+
+		found=0
+		while IFS="$tab" read -r at e_srv e_reason e_score e_detail; do
+			[ -n "$e_srv" ] || continue
+			if [ -n "$now" ] && [ -n "$at" ]; then
+				case "$at" in
+				*[!0-9]*) continue ;;
+				esac
+				[ "$at" -eq 0 ] || [ $((now - at)) -le "$HYSTERIA_FLOOR_TTL" ] || continue
+			fi
+			[ "$e_srv" = "$srv" ] || continue
+			found=1
+			if [ "$e_reason" = LINK_DEGRADED ]; then
+				has_degraded=1
+				case "$e_score" in
+				"" | *[!0-9]*) e_score=0 ;;
+				esac
+				if [ "$e_score" -gt "$best_score" ]; then
+					best_score="$e_score"
+					best_slot="$n"
+					best_server="$srv"
+					best_reason="$e_reason"
+					best_detail="$e_detail"
+				fi
+			fi
+			break
+		done 2>/dev/null < "$file"
+
+		[ "$found" = 1 ] || return 1
+		n=$((n + 1))
+	done
+
+	hysteria_floor_clear "$config"
+	if [ "$has_degraded" = 1 ] && [ -n "$best_slot" ]; then
+		HY_FLOOR_SLOT="$best_slot"
+		HY_FLOOR_SERVER="$best_server"
+		HY_FLOOR_REASON="$best_reason"
+		HY_FLOOR_DETAIL="$best_detail"
+		return 0
+	fi
+	return 1
+}
+
+# hysteria_claim_specific_slot claims a specific slot $3 of interface $1 (out
+# of $2 slots) when Setup selects the fail-open holder candidate.
+hysteria_claim_specific_slot() {
+	local config="$1" count="$2" want="$3"
+	local dir rotor
+
+	[ -n "$config" ] && [ -n "$count" ] && [ -n "$want" ] || return 1
+	dir=$(hysteria_claims_dir "$config")
+	mkdir -p "$dir" 2>/dev/null
+	rotor=$(hysteria_rotor_file "$config")
+	_hysteria_try_lock_slot "$config" "$count" "$want" "$rotor" "$dir"
+}
+
+hysteria_claim_slot() {
+	local config="$1" count="$2"
+	local dir n holder rotor start i=0 srv
+	local any_live=0 best_slot="" best_until=""
+
+	dir=$(hysteria_claims_dir "$config")
+	mkdir -p "$dir" 2>/dev/null
+
+	rotor=$(hysteria_rotor_file "$config")
+	start=0
+	[ -r "$rotor" ] && read -r start < "$rotor" 2>/dev/null
+	case "$start" in "" | *[!0-9]*) start=0 ;; esac
+
+	# Pass 0: during initial holder bring-up (before a bundle gate exists),
+	# prefer a candidate server not yet tried in the current refusal cycle, even
+	# if DNS discovery probing shuffled slot order across restarts.
+	if [ ! -f "$(hysteria_gate_file "$config")" ] && [ -r "$(hysteria_floor_file "$config")" ]; then
+		while [ "$i" -lt "$count" ]; do
+			n=$(((start + i) % count + 1))
+			i=$((i + 1))
+			_hysteria_slot_live "$dir" "$n" && continue
+			hysteria_backoff_active "$config" "$n" && continue
+			srv=$(hysteria_server_of "$config" "$n")
+			if [ -n "$srv" ] && hysteria_floor_seen "$config" "$srv"; then
+				continue
+			fi
+			if _hysteria_try_lock_slot "$config" "$count" "$n" "$rotor" "$dir"; then
+				return 0
+			fi
+		done
+		i=0
+	fi
+
+	# Pass 1: claim the next slot that is not in an active backoff/quarantine window.
+	while [ "$i" -lt "$count" ]; do
+		n=$(((start + i) % count + 1))
+		i=$((i + 1))
+
+		if _hysteria_slot_live "$dir" "$n"; then
+			any_live=1
+			continue
+		fi
+
+		if hysteria_backoff_active "$config" "$n"; then
+			if [ -z "$best_until" ] || [ "$HY_BACKOFF_UNTIL" -lt "$best_until" ]; then
+				best_until="$HY_BACKOFF_UNTIL"
+				best_slot="$n"
+			fi
+			continue
+		fi
+
+		if _hysteria_try_lock_slot "$config" "$count" "$n" "$rotor" "$dir"; then
+			return 0
+		fi
+		_hysteria_slot_live "$dir" "$n" && any_live=1
+	done
+
+	# Pass 2: if no bundle gate exists and zero links are currently active,
+	# fall back to the earliest-expiring backed-off slot so initial bring-up
+	# cannot starve when every server blipped simultaneously.
+	if [ "$any_live" = 0 ] && [ ! -f "$(hysteria_gate_file "$config")" ] && [ -n "$best_slot" ]; then
+		if _hysteria_try_lock_slot "$config" "$count" "$best_slot" "$rotor" "$dir"; then
+			return 0
+		fi
+	fi
+
+	return 1
+}
+
+# hysteria_claim_retarget points a claim we already hold at another pid, so that
+# it names the process actually holding the server rather than the shell that
+# arranged for it.
+#
+# The supervisor needs this and the dialer does not. The dialer execs, which
+# keeps its pid, so its claim names the client all along. A supervisor stays a
+# separate process from the pppd it starts, and pppd 2.5.2 sets no
+# PR_SET_PDEATHSIG and never checks its parent -- so a supervisor killed outright
+# leaves an orphaned pppd whose channel is still in the bundle, on a claim that
+# now names a dead shell. The idle supervisor reaps it within seconds and dials a
+# second session to the same concentrator, with the same account and the same
+# endpoint discriminator.
+#
+# rename(2) is what makes the swap atomic. "ln -sfn" is not.
+hysteria_claim_retarget() {
+	local link sup tmp
+	link="$(hysteria_claims_dir "$1")/$2"
+	[ "$(readlink "$link" 2>/dev/null)" = "${HY_CLAIM_PID:-$$}" ] || return 1
+	sup="$link.sup"
+	tmp="$link.sup$$"
+	rm -f "$tmp"
+	if ln -s "$$" "$tmp" 2>/dev/null; then
+		mv -f "$tmp" "$sup" 2>/dev/null || rm -f "$tmp"
+	fi
+	tmp="$link.rt$$"
+	rm -f "$tmp"
+	ln -s "$3" "$tmp" 2>/dev/null || return 1
+	mv -f "$tmp" "$link" 2>/dev/null || {
+		rm -f "$tmp"
+		return 1
+	}
+	HY_CLAIM_PID="$3"
+	return 0
+}
+
+# hysteria_release_slot gives a slot back, but only if it is still ours: a slot
+# reaped from us while we were dying belongs to whoever reaped it.
+hysteria_release_slot() {
+	local config="$1" slot="$2"
+	local link
+
+	[ -n "$slot" ] || return 0
+	link="$(hysteria_claims_dir "$config")/$slot"
+	[ "$(readlink "$link" 2>/dev/null)" = "${HY_CLAIM_PID:-$$}" ] || return 0
+	rm -f "$link" "$link.sup"
+	HY_CLAIM_PID=""
+	# The claim and the state that describes it go together. Leaving the state
+	# behind would show the next reader a carrying link held by a pid that has
+	# already exited -- and the reader's staleness check compares the state's pid
+	# against the claim, which by then names somebody else entirely.
+	#
+	# .lasterr is not removed here. It belongs to the server, not to this claim,
+	# and the moment worth reading it is exactly this one.
+	hysteria_state_clear "$config" "$slot"
+	return 0
+}
+
+# hysteria_state_clear drops the per-claim state for a slot.
+#
+# It exists separately from the release above because release frequently declines
+# to act. Once pppd has exited, the claim names a pid that answers nothing and is
+# no longer ours by the readlink test -- deliberately, since reaping a dead claim
+# is hysteria_claim_slot's job and doing it here would race it. But the state file
+# beside it describes an attempt that is definitively over, and a reader looking
+# at the two together cannot tell that from the files alone. Whoever knows the
+# attempt has ended says so.
+hysteria_state_clear() {
+	[ -n "$2" ] || return 0
+	rm -f "$(hysteria_slot_state "$1" "$2")" \
+		"$(hysteria_slot_client "$1" "$2")" \
+		"$(hysteria_slot_bytes "$1" "$2")"
+	return 0
+}
+
+# hysteria_state_write replaces a slot's shell-side state file with the key=value
+# words it is given.
+#
+# Written to a temporary name and renamed. A reader arriving between the truncate
+# and the write of "> file" sees an empty file and reports a working link as
+# unknown; rename(2) has no such window, and the temporary is keyed on the pid so
+# two writers cannot collide on it. This is the same reason hysteria_claim_retarget
+# does not use "ln -sfn".
+#
+# Absent keys mean "not known" and never "false" -- a reader that cannot tell
+# whether a member joined has to say so rather than pick an answer.
+hysteria_state_write() {
+	local config="$1" slot="$2"
+	local file tmp
+	shift 2
+
+	[ -n "$slot" ] || return 0
+	file=$(hysteria_slot_state "$config" "$slot")
+	tmp="$file.$$"
+
+	rm -f "$tmp"
+	{
+		while [ "$#" -gt 0 ]; do
+			printf '%s\n' "$1"
+			shift
+		done
+	} > "$tmp" 2>/dev/null || {
+		rm -f "$tmp"
+		return 1
+	}
+	mv -f "$tmp" "$file" 2>/dev/null || {
+		rm -f "$tmp"
+		return 1
+	}
+	return 0
+}
+
+# hysteria_lasterr_write records why this server's last attempt ended, and
+# hysteria_lasterr_clear forgets it once the same server carries traffic again.
+#
+# Kept out of hysteria_state_write's file on purpose: see the note beside
+# hysteria_slot_lasterr for why a reason tied to a claim is unreadable by the
+# time anyone wants it.
+#
+# The detail line is written with "if" and not with "[ ... ] && printf", and
+# that decides whether the record is kept: the note in the function gives the
+# mechanism. An empty detail is the common case and not the edge case. Only a
+# message that the LNS supplies fills it, so every failure that is seen locally,
+# a dial that timed out or a transport that closed, has none, and its record
+# must be kept all the same.
+hysteria_lasterr_write() {
+	local config="$1" slot="$2" code="$3" detail="$4"
+	local file tmp
+
+	[ -n "$slot" ] && [ -n "$code" ] || return 0
+	file=$(hysteria_slot_lasterr "$config" "$slot")
+	tmp="$file.$$"
+
+	rm -f "$tmp"
+	#
+	# A group's exit status is its last command's. Written as a && list, an empty
+	# detail makes the test itself the last thing to run and it returns 1, so the
+	# group reports failure, the "||" below fires, and a file that was written
+	# perfectly well is deleted instead of renamed. An "if" with no else returns 0
+	# when its condition is false, which is the honest answer here: nothing was
+	# supposed to be written, and nothing failed.
+	#
+	{
+		printf 'code=%s\n' "$code"
+		printf 'at=%s\n' "$(hysteria_uptime)"
+		if [ -n "$detail" ]; then
+			printf 'detail=%s\n' "$detail"
+		fi
+	} > "$tmp" 2>/dev/null || {
+		rm -f "$tmp"
+		return 1
+	}
+	mv -f "$tmp" "$file" 2>/dev/null || {
+		rm -f "$tmp"
+		return 1
+	}
+	return 0
+}
+
+hysteria_lasterr_clear() {
+	[ -n "$2" ] || return 0
+	rm -f "$(hysteria_slot_lasterr "$1" "$2")"
+}
+
+# Logging goes through a function for the same reason every other seam in this
+# file does: tests/route-pin.sh has to be able to silence it. It is also the only
+# thing the sweep below forks, and the sweep runs inside a teardown netifd is
+# waiting on.
+hysteria_pin_log() {
+	logger -t hysteria -p "daemon.$1" "$2"
+}
+
+# hysteria_pin_unpin removes one host route a client installed, and is the only
+# place this package changes the routing table from a shell.
+#
+# A function of its own rather than two lines inside the sweep, because it is the
+# seam a test has to replace: tests/route-pin.sh cannot be allowed to issue
+# "ip route del" against the machine running it.
+#
+# "proto 158" is what stops this from deleting somebody else's route to the same
+# server. The kernel treats a non-zero rtm_protocol as part of the match, so a
+# host route an operator wrote by hand for their own reasons survives this even
+# when every other field is identical. The number is the one the client tags its
+# routes with; there is deliberately no rt_protos.d file giving it a name, so it
+# is written here as a number and matched as a number.
+#
+# The destination and the tag are the whole of the match, which is the rule the
+# client applies to its own pins. The next hop and the device on the ledger line
+# are what was true when the pin was installed, and a pin that was installed
+# again after the gateway changed would not match them.
+#
+# The tagged delete is the only command, and what it says decides. A pin that is
+# already gone is the ordinary case -- the kernel drops every route through a
+# device that goes down -- and the kernel answers a delete that matches no route
+# with ESRCH, which the ip of BusyBox and the ip of iproute2 both print as
+# "RTNETLINK answers: No such process". That answer is success: there is nothing
+# left to remove. A route to the same destination without the tag gives the same
+# answer and stays. Every other failure of the delete is a failure, and there is
+# no second attempt without the tag, because the only route such a delete could
+# still match is one this package did not install.
+#
+# The family is stated rather than inferred. The implementations of ip do infer
+# it from the address, but they are different parsers and this is a delete.
+hysteria_pin_unpin() {
+	local dst="$1"
+	local fam=-4 err
+
+	command -v ip >/dev/null 2>&1 || return 1
+	case "$dst" in
+	*:*) fam=-6 ;;
+	esac
+
+	err=$(ip "$fam" route del "$dst" proto 158 2>&1) && return 0
+	case "$err" in
+	*"No such process"*) return 0 ;;
+	esac
+	return 1
+}
+
+# hysteria_pin_claimed_elsewhere reports whether any ledger on this router still
+# names this destination with an owner that is alive.
+#
+# Two clients can legitimately pin one address, and none of the three ways needs
+# anything to be misconfigured: the same host listed twice in the server list
+# gives two slots the same server, two hysteria interfaces can be pointed at one
+# concentrator, and two different names can resolve to one address, which is what
+# a round-robin A record or an anycast front end does by design. The pin is by the
+# address the client resolved, so all three arrive here as one route with two
+# users.
+#
+# Without this the sweep would delete such a route the moment one of its users
+# died, while the survivor still uses it. The survivor checks its pin every 5
+# seconds during a live session and puts the route back at its next check, and
+# until then its own packets to its own server can go into the tunnel it is
+# carrying.
+#
+# Every ledger in the directory is read, not merely this interface's, because the
+# claim that matters most comes from another file. The glob is the same shape the
+# client uses for the same question.
+#
+# Only ever asked about a line whose own owner has already failed "kill -0", so
+# there is no need to exclude that pid here: the same question about the same pid
+# gets the same answer a few lines further up.
+hysteria_pin_claimed_elsewhere() {
+	local dst="$1"
+	local dir file pid d gw dev
+
+	dir="${HYSTERIA_TEST_RUN_DIR:-/var/run}"
+	for file in "$dir"/hysteria-*.pins; do
+		[ -f "$file" ] || continue
+		while read -r pid d gw dev; do
+			[ "$d" = "$dst" ] || continue
+			case "$pid" in
+			"" | *[!0-9]*) continue ;;
+			esac
+			if kill -0 "$pid" 2>/dev/null; then
+				return 0
+			fi
+		done < "$file"
+	done
+	return 1
+}
+
+# hysteria_pins_sweep removes the host routes left behind by links that are gone.
+#
+# The client removes its own on the way out. This is for the case where it never
+# gets to -- killed outright, or taken down with the pppd whose pty child it is --
+# and that case is not exotic: it is what an ifdown does to the holder, and what
+# a supervisor's TERM trap does to every member. A pin nobody removes is a host
+# route to a concentrator through a gateway that was current when the link died,
+# and the day the WAN's next hop changes it stops being a shortcut and becomes a
+# black hole for the one address the tunnel cannot come up without.
+#
+# With no slot given it sweeps every slot of the interface, which is what teardown
+# wants; with one it sweeps that slot alone, which is what a supervisor cleaning
+# up after its own link wants.
+#
+# Two guards, and neither is decoration.
+#
+# The first is the pid recorded on each line: a line is dropped only when the
+# process that wrote it is gone, and left completely alone otherwise. A link that
+# fails releases its server at once and the spare supervisor dials it soon
+# after, so by the time the supervisor that failed reaches its cleanup the next
+# generation may already have pinned the same address -- and deleting a route
+# because a dead process once installed it would take out the live one.
+#
+# The second is the claim, read with the same readlink-then-compare
+# hysteria_release_slot uses. A slot whose claim is held by a living process is
+# being dialled right now, and the ledger describes that attempt whatever the file
+# happens to say at this instant: a client that has just started may not have
+# written its line yet, and what a reader sees in the meantime is its
+# predecessor's. Skipping the slot entirely is the only answer that is right in
+# both halves of that window.
+#
+# A ledger is written again only when this pass dropped a line from it, and the
+# lines of owners that are alive are carried into the new file as they stood.
+# The client and this sweep share no lock: the client reads the file and renames
+# a new one into place at each of its own writes, and removes it when it exits.
+# A sweep that rewrote a file from which it had dropped nothing could therefore
+# put back a line its owner had removed a moment before, and the next pass would
+# find a dead owner and a route that is not there. Leaving an unchanged file
+# alone closes that for every pass that has nothing to do, which is nearly all
+# of them.
+#
+# A dead owner's line whose route has already gone is dropped like any other and
+# is not a failure: hysteria_pin_unpin answers success when no tagged route to
+# the destination exists.
+#
+# The slot number is taken from the end of the file name. A UCI section name is
+# letters, digits and underscores, so the last "-" of the base name is the one
+# that this package put there.
+#
+# Each field of a ledger line reaches the argument list of "ip route del". The
+# file is 0600 in a directory that root owns, so the checks are not a defence
+# against a local user who writes it: they are a defence against a line that a
+# process killed in the middle of a write left short. A line that is not exactly
+# what the client writes is not acted on and is not carried into the new file,
+# because it names no route that this package installed.
+#
+# When the owner of a line is dead and a live owner pins the same destination
+# (see hysteria_pin_claimed_elsewhere), the line is dropped and the route stays.
+# The line of the live owner keeps the route accounted for, and a line that
+# names a dead pid would make every later sweep ask the same question again. A
+# delete that fails is logged and is not tried again: the owner is gone, so
+# nothing comes back for the line, and only a person can remove the route that
+# it names.
+#
+# The new ledger is written to a temporary name and renamed, for the reason
+# hysteria_state_write gives: a reader that arrives between the truncate and the
+# write of "> file" finds an empty ledger and concludes that nothing is pinned.
+# 2>/dev/null is before the redirect that can fail, which is the rule that
+# hysteria_status_device_stat states: the shell writes its "cannot create"
+# message to the stderr that is in force when that redirect is handled, and the
+# message would be in the output of the sweep. chmod is before the rename, so
+# the mode is right from the moment the file has its real name. The client
+# creates the ledger 0600, and with the umask of the sweeping process, which is
+# usually 022 for a root shell, every server address that the router dials
+# would be readable by every local user.
+hysteria_pins_sweep() {
+	local config="$1" slot="$2"
+	local dir claimsdir file n claim kept dropped tmp
+	local pid dst gw dev
+
+	dir="${HYSTERIA_TEST_RUN_DIR:-/var/run}"
+	claimsdir=$(hysteria_claims_dir "$config")
+
+	for file in "$dir"/hysteria-"$config"-*.pins; do
+		[ -f "$file" ] || continue
+
+		n=${file##*/}
+		n=${n%.pins}
+		n=${n##*-}
+		case "$n" in
+		"" | *[!0-9]*) continue ;;
+		esac
+		[ -z "$slot" ] || [ "$slot" = "$n" ] || continue
+
+		claim=$(readlink "$claimsdir/$n" 2>/dev/null)
+		if [ -n "$claim" ] && kill -0 "$claim" 2>/dev/null; then
+			continue
+		fi
+
+		kept=""
+		dropped=0
+		while read -r pid dst gw dev; do
+			case "$pid" in
+			"" | *[!0-9]*)
+				[ -z "$pid" ] || hysteria_pin_log warn \
+					"$config: ignoring an unreadable line in $file"
+				dropped=1
+				continue
+				;;
+			esac
+			case "$dst$gw$dev" in
+			"" | *[!0-9A-Za-z.:/_-]*)
+				hysteria_pin_log warn \
+					"$config: ignoring an unreadable line in $file"
+				dropped=1
+				continue
+				;;
+			esac
+			[ -n "$dst" ] && [ -n "$dev" ] || {
+				dropped=1
+				continue
+			}
+
+			if kill -0 "$pid" 2>/dev/null; then
+				kept="$kept$pid $dst $gw $dev
+"
+				continue
+			fi
+			dropped=1
+
+			if hysteria_pin_claimed_elsewhere "$dst"; then
+				hysteria_pin_log notice \
+					"$config: another link still pins $dst, leaving its route (slot $n, owner $pid is gone)"
+				continue
+			fi
+
+			if hysteria_pin_unpin "$dst" "$gw" "$dev"; then
+				hysteria_pin_log notice \
+					"$config: the server route pin $dst is cleared (slot $n, owner $pid is gone)"
+			else
+				hysteria_pin_log warn \
+					"$config: could not remove the server route pin $dst via ${gw:--} dev $dev"
+			fi
+		done < "$file"
+
+		[ "$dropped" = 1 ] || continue
+
+		if [ -n "$kept" ]; then
+			tmp="$file.$$"
+			rm -f "$tmp"
+			if printf '%s' "$kept" 2>/dev/null > "$tmp" &&
+				chmod 600 "$tmp" 2>/dev/null; then
+				mv -f "$tmp" "$file" 2>/dev/null || rm -f "$tmp"
+			else
+				rm -f "$tmp"
+			fi
+		else
+			rm -f "$file"
+		fi
+	done
+	return 0
+}
+
+# hysteria_server_of echoes the server address a slot dials, read back from the
+# YAML the protocol handler wrote. Used for logging only.
+hysteria_server_of() {
+	sed -n "s/^server: //p" "$(hysteria_slot_yaml "$1" "$2")" 2>/dev/null | tr -d "'\""
+}
+
+# hysteria_origin_of echoes the configured domain name a DNS-discovered slot
+# was resolved from, or empty when the slot came from a literal server entry.
+hysteria_origin_of() {
+	sed -n "s/^# origin: //p" "$(hysteria_slot_yaml "$1" "$2")" 2>/dev/null
+}
+
+# ---------------------------------------------------------------------------
+# DNS service discovery cache, in-tunnel refresh, and rolling rotation
+
+# hysteria_resolved_cache persists the last successful resolve-servers output
+# across interface rebuilds (like .rotor and .floor), keyed on a digest of the
+# discovery inputs so a transient DNS outage during proto_hysteria_setup falls
+# back to the last-known-good server list instead of evicting every server.
+hysteria_resolved_cache()    { echo "${HYSTERIA_TEST_RUN_DIR:-/var/run}/hysteria-$1.resolved"; }
+hysteria_discovery_file()    { echo "${HYSTERIA_TEST_RUN_DIR:-/var/run}/hysteria-$1.discovery"; }
+hysteria_template_yaml()     { echo "${HYSTERIA_TEST_RUN_DIR:-/var/run}/hysteria-$1.template.yaml"; }
+hysteria_tunnel_dns_file()   { echo "${HYSTERIA_TEST_RUN_DIR:-/var/run}/hysteria-$1.tundns"; }
+hysteria_disc_lock()         { echo "${HYSTERIA_TEST_RUN_DIR:-/var/run}/hysteria-$1.disc.lock"; }
+hysteria_disc_probe_cache()  { echo "${HYSTERIA_TEST_RUN_DIR:-/var/run}/hysteria-$1.disc.probe"; }
+hysteria_disc_check_file()   { echo "${HYSTERIA_TEST_RUN_DIR:-/var/run}/hysteria-$1.disc.check"; }
+hysteria_disc_rotating_file(){ echo "${HYSTERIA_TEST_RUN_DIR:-/var/run}/hysteria-$1.disc.rotating"; }
+hysteria_slot_rotate()       { echo "${HYSTERIA_TEST_RUN_DIR:-/var/run}/hysteria-$1-$2.rotate"; }
+
+# Seams for unit tests; production uses the installed binary, syslog, and /proc.
+hysteria_disc_bin() { echo "/usr/bin/hysteria2-ppp"; }
+hysteria_disc_log() { logger -t hysteria -p "daemon.$1" "$2"; }
+
+hysteria_disc_pid_is_client() {
+	local file cmd
+	case "$1" in
+	"" | *[!0-9]*) return 1 ;;
+	esac
+	file="/proc/$1/cmdline"
+	[ -r "$file" ] || return 1
+	cmd=$(tr '\000' ' ' 2>/dev/null < "$file")
+	case "$cmd" in
+	*hysteria2-ppp*) return 0 ;;
+	esac
+	return 1
+}
+
+HYSTERIA_DISC_PROBE_TTL=20
+HYSTERIA_DISC_CHECK_INTERVAL=35
+HYSTERIA_DISC_ROTATE_STEP=5
+HYSTERIA_DISC_ROTATE_TIMEOUT=30
+
+# hysteria_disc_key hashes the discovery inputs so a cached .resolved file is
+# reused only while the configured entries, DNS override, port-hop range and
+# multilink mode match.
+hysteria_disc_key() {
+	local key
+	key=$(printf '%s\n---\n%s\n---\n%s\n---\n%s\n' "$1" "$2" "$3" "$4" | md5sum 2>/dev/null | cut -c1-16)
+	case "$key" in
+	*[!0-9a-f]*) return 1 ;;
+	esac
+	[ "${#key}" -eq 16 ] || return 1
+	printf '%s\n' "$key"
+}
+
+hysteria_resolved_cache_write() {
+	local config="$1" key="$2" lines="$3"
+	local file tmp
+
+	[ -n "$config" ] && [ -n "$key" ] && [ -n "$lines" ] || return 1
+	file=$(hysteria_resolved_cache "$config")
+	tmp="$file.$$"
+	rm -f "$tmp"
+	(
+		umask 077
+		printf '# key=%s\n%s\n' "$key" "$lines"
+	) > "$tmp" 2>/dev/null || {
+		rm -f "$tmp"
+		return 1
+	}
+	chmod 600 "$tmp" 2>/dev/null
+	mv -f "$tmp" "$file" 2>/dev/null || {
+		rm -f "$tmp"
+		return 1
+	}
+	return 0
+}
+
+hysteria_resolved_cache_read() {
+	local config="$1" want_key="$2"
+	local file first="" line count=0
+
+	[ -n "$config" ] && [ -n "$want_key" ] || return 1
+	file=$(hysteria_resolved_cache "$config")
+	[ -r "$file" ] || return 1
+
+	{
+		IFS= read -r first || return 1
+		[ "$first" = "# key=$want_key" ] || return 1
+		while IFS= read -r line; do
+			[ -n "$line" ] || continue
+			printf '%s\n' "$line"
+			count=$((count + 1))
+		done
+	} < "$file"
+	[ "$count" -gt 0 ]
+}
+
+# hysteria_slot_yaml_from_template atomically writes a slot YAML from the
+# interface's template YAML, substituting server, default TLS SNI (when no
+# explicit SNI is configured), and the # origin comment.
+hysteria_slot_yaml_from_template() {
+	local tpl="$1" dst="$2" addr="$3" origin="$4" explicit_sni="$5"
+	local tmp q_addr q_origin has_tls=0 first=1 line
+
+	[ -r "$tpl" ] && [ -n "$dst" ] && [ -n "$addr" ] || return 1
+	q_addr=$(printf "'%s'" "$(printf '%s' "$addr" | sed "s/'/''/g")")
+	q_origin=""
+	[ -n "$origin" ] && q_origin=$(printf "'%s'" "$(printf '%s' "$origin" | sed "s/'/''/g")")
+
+	if grep -q '^tls:$' "$tpl" 2>/dev/null; then
+		has_tls=1
+	fi
+
+	tmp="$dst.$$"
+	rm -f "$tmp"
+	(
+		umask 077
+		while IFS= read -r line || [ -n "$line" ]; do
+			if [ "$first" = 1 ]; then
+				first=0
+				printf 'server: %s\n' "$q_addr"
+				if [ "$explicit_sni" != 1 ] && [ -n "$origin" ] && [ "$has_tls" = 0 ]; then
+					printf 'tls:\n'
+					printf '  sni: %s\n' "$q_origin"
+				fi
+				continue
+			fi
+			case "$line" in
+			"# origin: "*) continue ;;
+			esac
+			printf '%s\n' "$line"
+			if [ "$line" = "tls:" ] && [ "$explicit_sni" != 1 ] && [ -n "$origin" ]; then
+				printf '  sni: %s\n' "$q_origin"
+			fi
+		done < "$tpl"
+		if [ -n "$origin" ]; then
+			printf '# origin: %s\n' "$origin"
+		fi
+	) > "$tmp" 2>/dev/null || {
+		rm -f "$tmp"
+		return 1
+	}
+	chmod 600 "$tmp" 2>/dev/null
+	mv -f "$tmp" "$dst" 2>/dev/null || {
+		rm -f "$tmp"
+		return 1
+	}
+	return 0
+}
+
+hysteria_disc_lock_acquire() {
+	local config="$1" tries="${2:-10}"
+	local lock owner i=0
+
+	lock=$(hysteria_disc_lock "$config")
+	while [ "$i" -lt "$tries" ]; do
+		if mkdir "$lock" 2>/dev/null; then
+			printf '%s\n' "$$" > "$lock/pid" 2>/dev/null
+			return 0
+		fi
+		owner=""
+		[ -r "$lock/pid" ] && read -r owner 2>/dev/null < "$lock/pid"
+		case "$owner" in
+		"" | *[!0-9]*)
+			# Lock dir created moments ago or left empty by a crash; give a
+			# brief grace on the first pass before reaping.
+			if [ "$i" -gt 0 ]; then
+				rm -rf "$lock" 2>/dev/null
+				continue
+			fi
+			;;
+		*)
+			if ! kill -0 "$owner" 2>/dev/null; then
+				rm -rf "$lock" 2>/dev/null
+				continue
+			fi
+			;;
+		esac
+		i=$((i + 1))
+		[ "$i" -lt "$tries" ] && sleep 1
+	done
+	return 1
+}
+
+hysteria_disc_lock_release() {
+	local lock owner=""
+	lock=$(hysteria_disc_lock "$1")
+	[ -d "$lock" ] || return 0
+	[ -r "$lock/pid" ] && read -r owner 2>/dev/null < "$lock/pid"
+	if [ "$owner" = "$$" ] || [ -z "$owner" ]; then
+		rm -rf "$lock" 2>/dev/null
+	fi
+	return 0
+}
+
+_hysteria_disc_load_spec() {
+	local dfile
+	dfile=$(hysteria_discovery_file "$1")
+	[ -r "$dfile" ] || return 1
+	HY_DISC_KEY=""
+	HY_DISC_DNS_SERVER=""
+	HY_DISC_PORT_HOP=""
+	HY_DISC_EXPLICIT_SNI=0
+	HY_DISC_ENTRIES=""
+	HY_DISC_MAX="$HYSTERIA_MAX_LINKS"
+	# shellcheck disable=SC1090  # written by proto_hysteria_setup with mode 600
+	. "$dfile" || return 1
+	[ -n "$HY_DISC_ENTRIES" ]
+}
+
+_hysteria_disc_read_tundns() {
+	local file line out=""
+	file=$(hysteria_tunnel_dns_file "$1")
+	[ -r "$file" ] || return 0
+	while IFS= read -r line; do
+		[ -n "$line" ] || continue
+		out="${out:+$out,}$line"
+	done 2>/dev/null < "$file"
+	printf '%s' "$out"
+}
+
+# _hysteria_disc_run_resolve runs resolve-servers STRICTLY bound to the tunnel
+# interface <ifname> (--dns-bind-interface). probe_mode is "none", "probe", or
+# "strict" (--probe --require-reachable). Never falls back to WAN.
+_hysteria_disc_run_resolve() {
+	local config="$1" ifname="$2" probe_mode="$3"
+	local tpl tundns entry out rc=0
+
+	[ -n "$ifname" ] || return 1
+	tpl=$(hysteria_template_yaml "$config")
+	[ -r "$tpl" ] || return 1
+	tundns=$(_hysteria_disc_read_tundns "$config")
+
+	set -- -c "$tpl" resolve-servers --max "${HY_DISC_MAX:-$HYSTERIA_MAX_LINKS}" \
+		--dns-bind-interface "$ifname"
+	[ -n "$tundns" ] && set -- "$@" --tunnel-dns "$tundns"
+	[ -n "$HY_DISC_DNS_SERVER" ] && set -- "$@" --dns-server "$HY_DISC_DNS_SERVER"
+	[ -n "$HY_DISC_PORT_HOP" ] && set -- "$@" --port-hop "$HY_DISC_PORT_HOP"
+	case "$probe_mode" in
+	probe)  set -- "$@" --probe ;;
+	strict) set -- "$@" --probe --require-reachable ;;
+	esac
+	set -- "$@" --
+
+	# Append configured entries safely without glob expansion (IPv6 brackets).
+	local IFS_SAVE="$IFS"
+	IFS='
+'
+	set -f
+	for entry in $HY_DISC_ENTRIES; do
+		set +f
+		[ -n "$entry" ] && set -- "$@" "$entry"
+	done
+	set +f
+	IFS="$IFS_SAVE"
+
+	out=$("$(hysteria_disc_bin)" "$@" 2>/dev/null) || rc=$?
+	[ "$rc" -eq 0 ] && [ -n "$out" ] || return 1
+	printf '%s\n' "$out"
+}
+
+_hysteria_disc_probe_cache_read() {
+	local config="$1" want_strict="$2" now="$3"
+	local file header="" mode="" at="" line count=0
+
+	file=$(hysteria_disc_probe_cache "$config")
+	[ -r "$file" ] || return 1
+	{
+		IFS= read -r header || return 1
+		mode="${header%% *}"
+		at="${header#* }"
+		[ "$at" != "$header" ] || return 1
+		if [ "$want_strict" = 1 ] && [ "$mode" != strict ]; then
+			return 1
+		fi
+		case "$at" in
+		"" | *[!0-9]*) return 1 ;;
+		esac
+		[ $((now - at)) -le "$HYSTERIA_DISC_PROBE_TTL" ] || return 1
+		while IFS= read -r line; do
+			[ -n "$line" ] || continue
+			printf '%s\n' "$line"
+			count=$((count + 1))
+		done
+	} < "$file"
+	[ "$count" -gt 0 ]
+}
+
+_hysteria_disc_probe_cache_write() {
+	local config="$1" mode="$2" now="$3" lines="$4"
+	local file tmp
+
+	file=$(hysteria_disc_probe_cache "$config")
+	tmp="$file.$$"
+	rm -f "$tmp"
+	(
+		umask 077
+		printf '%s %s\n%s\n' "$mode" "$now" "$lines"
+	) > "$tmp" 2>/dev/null || {
+		rm -f "$tmp"
+		return 1
+	}
+	chmod 600 "$tmp" 2>/dev/null
+	mv -f "$tmp" "$file" 2>/dev/null || {
+		rm -f "$tmp"
+		return 1
+	}
+	return 0
+}
+
+_hysteria_disc_in_list() {
+	local want="$1" list="$2"
+	local tab addr origin
+	tab=$(printf '\t')
+	while IFS="$tab" read -r addr origin; do
+		[ "$addr" = "$want" ] && return 0
+	done <<EOF
+$list
+EOF
+	return 1
+}
+
+_hysteria_disc_slot_assigned_addrs() {
+	local config="$1" count="$2" exclude="$3"
+	local n=1 srv rotfile raddr rorigin tab
+	tab=$(printf '\t')
+
+	while [ "$n" -le "$count" ]; do
+		if [ "$n" != "$exclude" ]; then
+			srv=$(hysteria_server_of "$config" "$n")
+			[ -n "$srv" ] && printf '%s\n' "$srv"
+			rotfile=$(hysteria_slot_rotate "$config" "$n")
+			if [ -r "$rotfile" ]; then
+				IFS="$tab" read -r raddr rorigin 2>/dev/null < "$rotfile"
+				[ -n "$raddr" ] && printf '%s\n' "$raddr"
+			fi
+		fi
+		n=$((n + 1))
+	done
+}
+
+_hysteria_disc_pick_unassigned() {
+	local config="$1" count="$2" exclude="$3" list="$4"
+	local assigned tab addr origin used dup
+
+	HY_DISC_PICK_ADDR=""
+	HY_DISC_PICK_ORIGIN=""
+	assigned=$(_hysteria_disc_slot_assigned_addrs "$config" "$count" "$exclude")
+	tab=$(printf '\t')
+
+	while IFS="$tab" read -r addr origin; do
+		[ -n "$addr" ] || continue
+		dup=0
+		while IFS= read -r used; do
+			if [ "$used" = "$addr" ]; then
+				dup=1
+				break
+			fi
+		done <<EOF_USED
+$assigned
+EOF_USED
+		if [ "$dup" = 0 ]; then
+			HY_DISC_PICK_ADDR="$addr"
+			HY_DISC_PICK_ORIGIN="$origin"
+			return 0
+		fi
+	done <<EOF_LIST
+$list
+EOF_LIST
+	return 1
+}
+
+# _hysteria_disc_slot_is_up checks whether slot $2 of interface $1 has a live
+# carrying link, setting HY_DISC_SLOT_ROLE (holder|member) and HY_DISC_SLOT_PID.
+_hysteria_disc_slot_is_up() {
+	local config="$1" slot="$2"
+	local claimsdir pid stfile clfile key value role="" joined="" cl_state=""
+
+	HY_DISC_SLOT_ROLE=""
+	HY_DISC_SLOT_PID=""
+	claimsdir=$(hysteria_claims_dir "$config")
+	pid=$(readlink "$claimsdir/$slot" 2>/dev/null)
+	[ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || return 1
+
+	stfile=$(hysteria_slot_state "$config" "$slot")
+	if [ -r "$stfile" ]; then
+		while IFS='=' read -r key value; do
+			case "$key" in
+			role) role="$value" ;;
+			joined) joined="$value" ;;
+			esac
+		done 2>/dev/null < "$stfile"
+	fi
+	clfile=$(hysteria_slot_client "$config" "$slot")
+	if [ -r "$clfile" ]; then
+		while IFS='=' read -r key value; do
+			case "$key" in
+			state) cl_state="$value" ;;
+			esac
+		done 2>/dev/null < "$clfile"
+	fi
+
+	HY_DISC_SLOT_ROLE="$role"
+	HY_DISC_SLOT_PID="$pid"
+	if [ "$role" = member ]; then
+		[ "$joined" = 1 ] && return 0
+		return 1
+	fi
+	[ "$cl_state" = up ]
+}
+
+hysteria_disc_check_schedule() {
+	local config="$1" due="$2"
+	local file tmp
+	file=$(hysteria_disc_check_file "$config")
+	tmp="$file.$$"
+	rm -f "$tmp"
+	printf '%s\n' "$due" > "$tmp" 2>/dev/null &&
+		mv -f "$tmp" "$file" 2>/dev/null || rm -f "$tmp"
+	return 0
+}
+
+# hysteria_disc_rotating_done clears .disc.rotating once the rotating slot has
+# successfully joined the bundle on its new server.
+hysteria_disc_rotating_done() {
+	local config="$1" slot="$2"
+	local rfile rslot="" rat=""
+
+	rfile=$(hysteria_disc_rotating_file "$config")
+	[ -r "$rfile" ] || return 0
+	read -r rslot rat 2>/dev/null < "$rfile"
+	if [ "$rslot" = "$slot" ]; then
+		rm -f "$rfile"
+	fi
+	return 0
+}
+
+# hysteria_disc_apply_rotate applies a pending per-slot rotation request file
+# written by hysteria_disc_maybe_rotate, rewriting the slot YAML from template.
+hysteria_disc_apply_rotate() {
+	local config="$1" slot="$2"
+	local rotfile tpl tab addr="" origin="" old_srv
+
+	rotfile=$(hysteria_slot_rotate "$config" "$slot")
+	[ -r "$rotfile" ] || return 1
+	_hysteria_disc_load_spec "$config" || return 1
+	tpl=$(hysteria_template_yaml "$config")
+	tab=$(printf '\t')
+	IFS="$tab" read -r addr origin 2>/dev/null < "$rotfile"
+	[ -n "$addr" ] || return 1
+
+	old_srv=$(hysteria_server_of "$config" "$slot")
+	hysteria_slot_yaml_from_template "$tpl" "$(hysteria_slot_yaml "$config" "$slot")" \
+		"$addr" "$origin" "$HY_DISC_EXPLICIT_SNI" || return 1
+	hysteria_disc_log notice \
+		"$config: rotated slot $slot ($old_srv -> $addr) via in-tunnel DNS discovery"
+	return 0
+}
+
+# hysteria_disc_refresh_dead_slot runs while a supervisor still owns a failed
+# slot (via .sup). If the bundle is up and in-tunnel DNS shows that this slot's
+# server IP disappeared from DNS and an unassigned replacement IP exists, it
+# rewrites ONLY this slot's YAML and clears its backoff/lasterr so it redials
+# immediately. If DNS is unavailable, it leaves the slot untouched (never
+# evicting any server).
+hysteria_disc_refresh_dead_slot() {
+	local config="$1" slot="$2" count="$3" ifname="$4"
+	local tpl cur_srv now list="" probed=""
+
+	[ -r "$(hysteria_discovery_file "$config")" ] || return 1
+	tpl=$(hysteria_template_yaml "$config")
+	[ -r "$tpl" ] || return 1
+
+	hysteria_disc_lock_acquire "$config" 10 || return 1
+	if ! _hysteria_disc_load_spec "$config"; then
+		hysteria_disc_lock_release "$config"
+		return 1
+	fi
+
+	cur_srv=$(hysteria_server_of "$config" "$slot")
+	now=$(hysteria_uptime) || now=0
+
+	if list=$(_hysteria_disc_probe_cache_read "$config" 0 "$now"); then
+		:
+	else
+		if ! list=$(_hysteria_disc_run_resolve "$config" "$ifname" none); then
+			hysteria_disc_lock_release "$config"
+			return 1
+		fi
+		[ -n "$HY_DISC_KEY" ] && hysteria_resolved_cache_write "$config" "$HY_DISC_KEY" "$list"
+		if [ -n "$cur_srv" ] && _hysteria_disc_in_list "$cur_srv" "$list"; then
+			hysteria_disc_lock_release "$config"
+			return 1
+		fi
+		if _hysteria_disc_pick_unassigned "$config" "$count" "$slot" "$list"; then
+			if probed=$(_hysteria_disc_run_resolve "$config" "$ifname" probe); then
+				list="$probed"
+				_hysteria_disc_probe_cache_write "$config" probe "$now" "$list"
+			fi
+		fi
+	fi
+
+	if [ -n "$cur_srv" ] && _hysteria_disc_in_list "$cur_srv" "$list"; then
+		hysteria_disc_lock_release "$config"
+		return 1
+	fi
+
+	if ! _hysteria_disc_pick_unassigned "$config" "$count" "$slot" "$list"; then
+		hysteria_disc_lock_release "$config"
+		return 1
+	fi
+
+	if ! hysteria_slot_yaml_from_template "$tpl" "$(hysteria_slot_yaml "$config" "$slot")" \
+		"$HY_DISC_PICK_ADDR" "$HY_DISC_PICK_ORIGIN" "$HY_DISC_EXPLICIT_SNI"; then
+		hysteria_disc_lock_release "$config"
+		return 1
+	fi
+
+	rm -f "$(hysteria_slot_rotate "$config" "$slot")"
+	hysteria_backoff_clear "$config" "$slot"
+	hysteria_lasterr_clear "$config" "$slot"
+	hysteria_disc_log notice \
+		"$config: replaced dead slot $slot ($cur_srv -> $HY_DISC_PICK_ADDR) via in-tunnel DNS discovery"
+	hysteria_disc_lock_release "$config"
+	return 0
+}
+
+# hysteria_disc_maybe_rotate performs the shared periodic in-tunnel DNS check
+# (zero WAN packets when nothing changed) and proactively rotates at most ONE
+# stale live slot at a time while >= 2 links are up and carrying, only after a
+# replacement IP passes a strict QUIC reachability probe. On any DNS failure it
+# does nothing and never evicts live links.
+hysteria_disc_maybe_rotate() {
+	local config="$1" count="$2" ifname="$3"
+	local cfile due="" now jitter tpl list="" probed=""
+	local rfile rslot="" rat="" n=1 live_up=0 stale_count=0
+	local stale_member="" stale_holder="" stale_holder_pid=""
+	local srv target="" old_srv rotfile tmp
+
+	[ -r "$(hysteria_discovery_file "$config")" ] || return 0
+	tpl=$(hysteria_template_yaml "$config")
+	[ -r "$tpl" ] || return 0
+
+	now=$(hysteria_uptime) || return 0
+	case "$now" in
+	"" | *[!0-9]*) return 0 ;;
+	esac
+
+	cfile=$(hysteria_disc_check_file "$config")
+	if [ -r "$cfile" ]; then
+		read -r due 2>/dev/null < "$cfile"
+		case "$due" in
+		"" | *[!0-9]*) due="" ;;
+		*) [ "$now" -lt "$due" ] && return 0 ;;
+		esac
+	fi
+
+	# Non-blocking: if another supervisor is running the check, skip this tick.
+	hysteria_disc_lock_acquire "$config" 1 || return 0
+
+	# Re-read due under the lock so only one supervisor queries per interval.
+	if [ -r "$cfile" ]; then
+		due=""
+		read -r due 2>/dev/null < "$cfile"
+		case "$due" in
+		"" | *[!0-9]*) ;;
+		*)
+			if [ "$now" -lt "$due" ]; then
+				hysteria_disc_lock_release "$config"
+				return 0
+			fi
+			;;
+		esac
+	fi
+
+	jitter=$(( ($$ + now) % 11 ))
+	hysteria_disc_check_schedule "$config" "$((now + HYSTERIA_DISC_CHECK_INTERVAL + jitter))"
+
+	if ! _hysteria_disc_load_spec "$config"; then
+		hysteria_disc_lock_release "$config"
+		return 0
+	fi
+
+	# Step 1: lightweight in-tunnel DNS query ONLY (no --probe -> zero WAN packets).
+	if ! list=$(_hysteria_disc_run_resolve "$config" "$ifname" none); then
+		hysteria_disc_lock_release "$config"
+		return 0
+	fi
+	[ -n "$HY_DISC_KEY" ] && hysteria_resolved_cache_write "$config" "$HY_DISC_KEY" "$list"
+
+	# Check whether a previously scheduled rolling rotation is still in flight.
+	rfile=$(hysteria_disc_rotating_file "$config")
+	if [ -r "$rfile" ]; then
+		read -r rslot rat 2>/dev/null < "$rfile"
+		case "$rat" in
+		"" | *[!0-9]*) rm -f "$rfile" ;;
+		*)
+			if [ -n "$rslot" ] && _hysteria_disc_slot_is_up "$config" "$rslot" &&
+				_hysteria_disc_in_list "$(hysteria_server_of "$config" "$rslot")" "$list"; then
+				rm -f "$rfile"
+			elif [ $((now - rat)) -lt "$HYSTERIA_DISC_ROTATE_TIMEOUT" ]; then
+				hysteria_disc_check_schedule "$config" "$((now + HYSTERIA_DISC_ROTATE_STEP))"
+				hysteria_disc_lock_release "$config"
+				return 0
+			else
+				rm -f "$rfile"
+			fi
+			;;
+		esac
+	fi
+
+	while [ "$n" -le "$count" ]; do
+		if _hysteria_disc_slot_is_up "$config" "$n"; then
+			live_up=$((live_up + 1))
+			srv=$(hysteria_server_of "$config" "$n")
+			if [ -n "$srv" ] && ! _hysteria_disc_in_list "$srv" "$list" &&
+				[ ! -f "$(hysteria_slot_rotate "$config" "$n")" ]; then
+				stale_count=$((stale_count + 1))
+				if [ "$HY_DISC_SLOT_ROLE" = member ] && [ -z "$stale_member" ]; then
+					stale_member="$n"
+				elif [ "$HY_DISC_SLOT_ROLE" = holder ] && [ -z "$stale_holder" ]; then
+					stale_holder="$n"
+					stale_holder_pid="$HY_DISC_SLOT_PID"
+				fi
+			fi
+		fi
+		n=$((n + 1))
+	done
+
+	if [ "$stale_count" -eq 0 ] || [ "$live_up" -lt 2 ]; then
+		hysteria_disc_lock_release "$config"
+		return 0
+	fi
+
+	if ! _hysteria_disc_pick_unassigned "$config" "$count" "" "$list"; then
+		hysteria_disc_lock_release "$config"
+		return 0
+	fi
+
+	# Step 2: verify at least one unassigned replacement passes QUIC probe
+	# before proactively dropping a healthy live link.
+	if probed=$(_hysteria_disc_probe_cache_read "$config" 1 "$now"); then
+		:
+	else
+		if ! probed=$(_hysteria_disc_run_resolve "$config" "$ifname" strict); then
+			hysteria_disc_log warn \
+				"$config: in-tunnel DNS sees rotated servers, but no new server passed QUIC probe; keeping existing links"
+			hysteria_disc_lock_release "$config"
+			return 0
+		fi
+		_hysteria_disc_probe_cache_write "$config" strict "$now" "$probed"
+	fi
+
+	if ! _hysteria_disc_pick_unassigned "$config" "$count" "" "$probed"; then
+		hysteria_disc_lock_release "$config"
+		return 0
+	fi
+
+	if [ -n "$stale_member" ]; then
+		target="$stale_member"
+		old_srv=$(hysteria_server_of "$config" "$target")
+		rotfile=$(hysteria_slot_rotate "$config" "$target")
+		tmp="$rotfile.$$"
+		rm -f "$tmp"
+		if ( umask 077; printf '%s\t%s\n' "$HY_DISC_PICK_ADDR" "$HY_DISC_PICK_ORIGIN" ) > "$tmp" 2>/dev/null &&
+			chmod 600 "$tmp" 2>/dev/null &&
+			mv -f "$tmp" "$rotfile" 2>/dev/null; then
+			printf '%s %s\n' "$target" "$now" > "$rfile" 2>/dev/null
+			hysteria_disc_log notice \
+				"$config: scheduling rolling rotation of member slot $target ($old_srv -> $HY_DISC_PICK_ADDR)"
+			if [ "$stale_count" -gt 1 ]; then
+				hysteria_disc_check_schedule "$config" "$((now + HYSTERIA_DISC_ROTATE_STEP))"
+			fi
+		else
+			rm -f "$tmp"
+		fi
+	elif [ -n "$stale_holder" ] && [ -n "$stale_holder_pid" ]; then
+		target="$stale_holder"
+		old_srv=$(hysteria_server_of "$config" "$target")
+		if hysteria_disc_pid_is_client "$stale_holder_pid" &&
+			hysteria_slot_yaml_from_template "$tpl" "$(hysteria_slot_yaml "$config" "$target")" \
+				"$HY_DISC_PICK_ADDR" "$HY_DISC_PICK_ORIGIN" "$HY_DISC_EXPLICIT_SNI"; then
+			hysteria_backoff_clear "$config" "$target"
+			hysteria_lasterr_clear "$config" "$target"
+			printf '%s %s\n' "$target" "$now" > "$rfile" 2>/dev/null
+			hysteria_disc_log notice \
+				"$config: rotating holder slot $target ($old_srv -> $HY_DISC_PICK_ADDR)"
+			kill -TERM "$stale_holder_pid" 2>/dev/null
+		fi
+	fi
+
+	hysteria_disc_lock_release "$config"
+	return 0
+}

@@ -27,21 +27,22 @@ type HopIntervalConfig struct {
 }
 
 type udpHopPacketConn struct {
-	Addr          net.Addr
-	Addrs         []net.Addr
+	Addr          *UDPHopAddr
+	PortCount     int
 	HopInterval   HopIntervalConfig
 	ListenUDPFunc ListenUDPFunc
 
 	connMutex   sync.RWMutex
 	prevConn    net.PacketConn
 	currentConn net.PacketConn
-	addrIndex   int
+	currentDest *net.UDPAddr
 
 	readBufferSize  int
 	writeBufferSize int
 	deadline        time.Time
 	readDeadline    time.Time
 	writeDeadline   time.Time
+	rawControls     []func(fd uintptr)
 
 	recvQueue chan *udpPacket
 	closeChan chan struct{}
@@ -65,15 +66,15 @@ func NewUDPHopPacketConn(addr *UDPHopAddr, hopInterval HopIntervalConfig, listen
 	if err != nil {
 		return nil, err
 	}
+	if addr == nil || addr.PortCount() == 0 {
+		return nil, errors.New("udphop: empty port set")
+	}
 	if listenUDPFunc == nil {
 		listenUDPFunc = func() (net.PacketConn, error) {
 			return net.ListenUDP("udp", nil)
 		}
 	}
-	addrs, err := addr.addrs()
-	if err != nil {
-		return nil, err
-	}
+	portCount := addr.PortCount()
 	curConn, err := listenUDPFunc()
 	if err != nil {
 		return nil, err
@@ -81,12 +82,12 @@ func NewUDPHopPacketConn(addr *UDPHopAddr, hopInterval HopIntervalConfig, listen
 	debug, _ := strconv.ParseBool(os.Getenv(debugEnv))
 	hConn := &udpHopPacketConn{
 		Addr:          addr,
-		Addrs:         addrs,
+		PortCount:     portCount,
 		HopInterval:   hopInterval,
 		ListenUDPFunc: listenUDPFunc,
 		prevConn:      nil,
 		currentConn:   curConn,
-		addrIndex:     rand.Intn(len(addrs)),
+		currentDest:   addr.AddrAt(rand.Intn(portCount)),
 		recvQueue:     make(chan *udpPacket, packetQueueSize),
 		closeChan:     make(chan struct{}),
 		bufPool: sync.Pool{
@@ -200,6 +201,9 @@ func (u *udpHopPacketConn) hop(hopInterval time.Duration) {
 	}
 	u.prevConn = u.currentConn
 	u.currentConn = newConn
+	for _, fn := range u.rawControls {
+		_ = applyRawControl(u.currentConn, fn)
+	}
 	// Set buffer sizes if previously set
 	if u.readBufferSize > 0 {
 		_ = trySetReadBuffer(u.currentConn, u.readBufferSize)
@@ -217,14 +221,15 @@ func (u *udpHopPacketConn) hop(hopInterval time.Duration) {
 		_ = u.currentConn.SetWriteDeadline(u.writeDeadline)
 	}
 	go u.recvLoop(newConn)
-	// Update addrIndex to a new random value
-	prevRemote := u.Addrs[u.addrIndex]
-	u.addrIndex = rand.Intn(len(u.Addrs))
+	prevRemote := u.currentDest
+	if u.Addr != nil && u.PortCount > 0 {
+		u.currentDest = u.Addr.AddrAt(rand.Intn(u.PortCount))
+	}
 	if u.debug {
 		u.debugPrint("Hop after %s: local=%s -> %s remote=%s -> %s",
 			formatHopInterval(hopInterval),
 			u.prevConn.LocalAddr(), u.currentConn.LocalAddr(),
-			prevRemote, u.Addrs[u.addrIndex])
+			prevRemote, u.currentDest)
 	}
 }
 
@@ -254,7 +259,7 @@ func (u *udpHopPacketConn) WriteTo(b []byte, addr net.Addr) (n int, err error) {
 	}
 	// Skip the check for now, always write to the server,
 	// for the same reason as in ReadFrom.
-	return u.currentConn.WriteTo(b, u.Addrs[u.addrIndex])
+	return u.currentConn.WriteTo(b, u.currentDest)
 }
 
 func (u *udpHopPacketConn) Close() error {
@@ -272,7 +277,6 @@ func (u *udpHopPacketConn) Close() error {
 	err := u.currentConn.Close()
 	close(u.closeChan)
 	u.closed = true
-	u.Addrs = nil // For GC
 	return err
 }
 
@@ -338,14 +342,56 @@ func (u *udpHopPacketConn) SetWriteBuffer(bytes int) error {
 	return trySetWriteBuffer(u.currentConn, bytes)
 }
 
+// hopRawConn records socket-level Control callbacks (such as quic-go enabling
+// the DF bit for DPLPMTUD) so every new socket opened on a subsequent port hop
+// receives the exact same descriptor configuration.
+type hopRawConn struct {
+	parent *udpHopPacketConn
+	conn   net.PacketConn
+	raw    syscall.RawConn
+}
+
+func (r *hopRawConn) Control(f func(fd uintptr)) error {
+	if err := r.raw.Control(f); err != nil {
+		return err
+	}
+	r.parent.connMutex.Lock()
+	r.parent.rawControls = append(r.parent.rawControls, f)
+	if r.parent.currentConn != nil && r.parent.currentConn != r.conn {
+		_ = applyRawControl(r.parent.currentConn, f)
+	}
+	r.parent.connMutex.Unlock()
+	return nil
+}
+
+func (r *hopRawConn) Read(f func(fd uintptr) (done bool)) error  { return r.raw.Read(f) }
+func (r *hopRawConn) Write(f func(fd uintptr) (done bool)) error { return r.raw.Write(f) }
+
+func applyRawControl(pc net.PacketConn, f func(fd uintptr)) error {
+	sc, ok := pc.(syscall.Conn)
+	if !ok {
+		return nil
+	}
+	rc, err := sc.SyscallConn()
+	if err != nil {
+		return err
+	}
+	return rc.Control(f)
+}
+
 func (u *udpHopPacketConn) SyscallConn() (syscall.RawConn, error) {
 	u.connMutex.RLock()
-	defer u.connMutex.RUnlock()
-	sc, ok := u.currentConn.(syscall.Conn)
+	cur := u.currentConn
+	u.connMutex.RUnlock()
+	sc, ok := cur.(syscall.Conn)
 	if !ok {
 		return nil, errors.New("not supported")
 	}
-	return sc.SyscallConn()
+	rc, err := sc.SyscallConn()
+	if err != nil {
+		return nil, err
+	}
+	return &hopRawConn{parent: u, conn: cur, raw: rc}, nil
 }
 
 func trySetReadBuffer(pc net.PacketConn, bytes int) error {

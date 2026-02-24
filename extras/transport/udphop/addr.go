@@ -15,10 +15,10 @@ func (e InvalidPortError) Error() string {
 	return fmt.Sprintf("%s is not a valid port number or range", e.PortStr)
 }
 
-// UDPHopAddr contains an IP address and a list of ports.
+// UDPHopAddr contains an IP address and a normalized union of port ranges.
 type UDPHopAddr struct {
 	IP      net.IP
-	Ports   []uint16
+	Ranges  utils.PortUnion
 	PortStr string
 }
 
@@ -30,17 +30,29 @@ func (a *UDPHopAddr) String() string {
 	return net.JoinHostPort(a.IP.String(), a.PortStr)
 }
 
-// addrs returns a list of net.Addr's, one for each port.
-func (a *UDPHopAddr) addrs() ([]net.Addr, error) {
-	var addrs []net.Addr
-	for _, port := range a.Ports {
-		addr := &net.UDPAddr{
-			IP:   a.IP,
-			Port: int(port),
-		}
-		addrs = append(addrs, addr)
+// PortCount returns the total number of distinct ports covered by Ranges.
+func (a *UDPHopAddr) PortCount() int {
+	total := 0
+	for _, r := range a.Ranges {
+		total += int(r.End) - int(r.Start) + 1
 	}
-	return addrs, nil
+	return total
+}
+
+// AddrAt maps an index in [0, PortCount()) onto the corresponding UDP address
+// without materializing one net.UDPAddr per port in large ranges.
+func (a *UDPHopAddr) AddrAt(index int) *net.UDPAddr {
+	for _, r := range a.Ranges {
+		span := int(r.End) - int(r.Start) + 1
+		if index < span {
+			return &net.UDPAddr{
+				IP:   a.IP,
+				Port: int(r.Start) + index,
+			}
+		}
+		index -= span
+	}
+	return nil
 }
 
 func ResolveUDPHopAddr(addr string) (*UDPHopAddr, error) {
@@ -52,16 +64,13 @@ func ResolveUDPHopAddr(addr string) (*UDPHopAddr, error) {
 	if err != nil {
 		return nil, err
 	}
-	result := &UDPHopAddr{
-		IP:      ip.IP,
-		PortStr: portStr,
-	}
-
 	pu := utils.ParsePortUnion(portStr)
 	if pu == nil {
 		return nil, InvalidPortError{portStr}
 	}
-	result.Ports = pu.Ports()
-
-	return result, nil
+	return &UDPHopAddr{
+		IP:      ip.IP,
+		Ranges:  pu,
+		PortStr: portStr,
+	}, nil
 }
