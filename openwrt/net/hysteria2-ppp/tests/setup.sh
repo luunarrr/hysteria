@@ -112,6 +112,15 @@ EOF
 # handler sets and its arguments, the supervisor one line of arguments.
 cat > "$BIN/hysteria2-ppp" <<'EOF'
 #!/bin/sh
+if [ "$1" = "derive-psk" ]; then
+	cred=$(cat)
+	printf '%s\n' "$cred" >> "$0.derive_seen"
+	if [ -f "$0.derive_out" ]; then
+		cat "$0.derive_out"
+		exit 0
+	fi
+	exit 1
+fi
 if [ "$1" = "-c" ] && [ "$3" = "resolve-servers" ]; then
 	echo "$*" > "$0.resolve_args"
 	[ -f "$0.resolve_out" ] && cat "$0.resolve_out"
@@ -790,6 +799,14 @@ run_setup
 chk "11d. invalid dns_server override: DNS_SERVER_INVALID and block" \
 	"$SETUP_RC|$(said "$ERRORS")|$(said "$BLOCKS")" "1|$CFG DNS_SERVER_INVALID;|$CFG;"
 
+fresh
+json_add_string dns_discovery '1'
+json_add_string camouflage_enabled '1'
+json_add_string camouflage_server_ip '198.51.100.1'
+run_setup
+chk "11e. camouflage_server_ip with dns_discovery: CAMOUFLAGE_SERVER_IP_MULTILINK and block" \
+	"$SETUP_RC|$(said "$ERRORS")|$(said "$BLOCKS")" "1|$CFG CAMOUFLAGE_SERVER_IP_MULTILINK;|$CFG;"
+
 # --- 12. per-link Brutal bandwidth override, BBR default, validation ---
 
 fresh
@@ -855,7 +872,7 @@ has "13f. once all bundle candidates are refused, setup dials least-bad slot 2 f
 has "13g. slot 2 lasterr preserves least-bad admission metrics" \
 	"$(said "$RUN/hysteria-$CFG-2.lasterr")" "down=13/24"
 
-# --- 14. max_links validation, explicit cap, and RAM-aware auto tiers ---
+# --- 14. max_links validation, explicit cap, RAM-aware auto tiers, and pre-derived PSK ---
 
 fresh
 json_add_string max_links '17'
@@ -897,6 +914,20 @@ hysteria_mem_total_kb() { echo 496724; }
 chk "14g. auto tier for 512 MB router is 16" "$(hysteria_effective_max_links 0)" "16"
 hysteria_mem_total_kb() { return 1; }
 chk "14h. unreadable meminfo fails open to 16" "$(hysteria_effective_max_links auto)" "16"
+
+fresh
+rm -f "$BIN/hysteria2-ppp.derive_seen"
+printf '%s\n' 'QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE=' > "$BIN/hysteria2-ppp.derive_out"
+json_add_string extra_server '198.51.100.20:443'
+json_add_string camouflage_enabled '1'
+run_setup
+chk "14i. setup with camouflage pre-derives PSK once across all slots" \
+	"$SETUP_RC|$(wc -l < "$BIN/hysteria2-ppp.derive_seen" | tr -d ' ')" "0|1"
+has "14j. slot 1 YAML receives pre-derived camouflage.secret" \
+	"$(said "$RUN/hysteria-$CFG-1.yaml")" "  secret: 'QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE=';"
+has "14k. slot 2 YAML receives pre-derived camouflage.secret" \
+	"$(said "$RUN/hysteria-$CFG-2.yaml")" "  secret: 'QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE=';"
+rm -f "$BIN/hysteria2-ppp.derive_out" "$BIN/hysteria2-ppp.derive_seen"
 
 DONE=1
 exit $fail

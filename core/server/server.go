@@ -114,6 +114,11 @@ func NewServer(config *Config) (Server, error) {
 		Conn:       config.Conn,
 		DisableGSO: config.QUICConfig.DisableGSO,
 	}
+	if configurer, ok := config.Conn.(interface {
+		ConfigureServer(tr *quic.Transport, config *quic.Config)
+	}); ok {
+		configurer.ConfigureServer(tr, quicConfig)
+	}
 	// A nil key means quic-go never sends stateless resets. Clients then have to
 	// wait for the idle timeout to notice the server is gone, so keep them on
 	// unless the user explicitly asks otherwise.
