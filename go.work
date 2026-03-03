@@ -7,3 +7,5 @@ use (
 	./core
 	./extras
 )
+
+replace github.com/apernet/quic-go => github.com/luunarrr/quic-go v0.0.0-20261225160000-7690ee80e12e
