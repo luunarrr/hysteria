@@ -1,0 +1,366 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+    tags: ["app/v*.*.*"]
+
+permissions:
+  contents: write # the release job attaches assets
+  actions: write # the cleanup job deletes old runs
+
+jobs:
+  prepare:
+    name: Prepare
+    runs-on: ubuntu-latest
+    outputs:
+      is_release: ${{ steps.info.outputs.is_release }}
+      version: ${{ steps.info.outputs.version }}
+      full_sha: ${{ steps.info.outputs.full_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      # This fork carries only its own app/v* tags, so describe would otherwise
+      # measure master against whichever fork release came last and understate
+      # the base right after a rebase onto a newer upstream. Fetched rather than
+      # pushed into the fork: upstream has seventy of these, and every one of
+      # them matches this workflow's own tag trigger.
+      - name: Fetch upstream tags for the version base
+        run: |
+          git remote add upstream https://github.com/apernet/hysteria.git
+          git fetch --no-recurse-submodules --tags --quiet upstream || \
+            echo "::warning::could not fetch upstream tags; the version base may be stale"
+      - name: Compute build info
+        id: info
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/app/v* ]]; then
+            echo "is_release=true" >> "$GITHUB_OUTPUT"
+            echo "version=${GITHUB_REF#refs/tags/app/v}" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_release=false" >> "$GITHUB_OUTPUT"
+            LATEST_TAG=$(git describe --tags --match 'app/v*' --abbrev=0 2>/dev/null || echo "app/v0.0.0")
+            echo "version=${LATEST_TAG#app/v}_git~${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          fi
+          echo "full_sha=${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+
+  # Upstream's own test workflow, folded in rather than reinvented. It carries
+  # the uv setup the Go tests need: several spawn a bare `python` helper and fail
+  # without one on PATH. Stress tests run under the five-minute timeout that
+  # upstream gives them.
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27"
+          check-latest: true
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+
+      - name: Install Python dependencies
+        run: uv sync
+        env:
+          UV_COMPILE_BYTECODE: "1"
+
+      - name: Activate Python environment
+        run: |
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+          echo "VIRTUAL_ENV=$PWD/.venv" >> "$GITHUB_ENV"
+
+      - name: Install gofumpt
+        run: go install mvdan.cc/gofumpt@latest
+
+      - name: Check format
+        run: python hyperbole.py format-check
+
+      - name: Test core
+        working-directory: core
+        run: go test -count=1 -timeout=5m ./...
+
+      - name: Test extras
+        working-directory: extras
+        run: go test -count=1 ./...
+
+      - name: Test app
+        working-directory: app
+        run: go test -count=1 ./...
+
+  # The shell that ships to a router, run by the suites that sit beside it. They
+  # cover the set-up function of the protocol handler, the claim pool, the
+  # stored link MRU, the status collector and its two formatters, the dial gate
+  # and the route pin -- none of which any Go test touches.
+  #
+  # Under three shells. BusyBox ash is the shell these files run under on a
+  # router. dash is a second strict POSIX shell, which fails a construct that
+  # only bash has. bash fails a suite that passes only because of a behaviour
+  # the other two share. A failure under any of the three fails the job.
+  #
+  # Globbed rather than listed, so a suite added later runs without this file
+  # being touched -- and a glob that matches nothing fails the job, because a
+  # test step that silently tests nothing is worse than not having one.
+  shell:
+    name: Shell tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # dash is /bin/sh on the ubuntu runners and so is always there, but the
+      # image is not this workflow's to assume. Installed only if missing, and
+      # the check is an "if" so that a shell running under -e does not treat a
+      # false test as a failed step.
+      - name: Install dash
+        run: |
+          if ! command -v dash > /dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends dash
+          fi
+
+      # The runner image has no busybox of its own to rely on. busybox-static
+      # gives one program whose "sh" applet is ash; the last line fails the step
+      # when that applet is not there.
+      - name: Install BusyBox
+        run: |
+          if ! command -v busybox > /dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends busybox-static
+          fi
+          busybox sh -c 'exit 0'
+
+      # The BusyBox applets come first in the search path, so that mkdir, ln,
+      # readlink, sed and the rest are the programs a router has, under each of
+      # the three shells. The claim pool takes its lock with mkdir, and so needs
+      # a mkdir that fails when the name is there. The mkdir of the ubuntu-26.04
+      # runner image lets two processes that race for one name both succeed.
+      #
+      # $sh is expanded without quotes so that "busybox sh" is two words.
+      - name: Run the OpenWrt package suites
+        run: |
+          set -eu
+          applets=$(mktemp -d)
+          busybox --install -s "$applets"
+          PATH="$applets:$PATH"
+          found=0
+          for t in openwrt/net/hysteria2-ppp/tests/*.sh; do
+            [ -f "$t" ] || continue
+            found=$((found + 1))
+            for sh in dash bash "busybox sh"; do
+              echo "::group::$sh $t"
+              $sh "$t"
+              echo "::endgroup::"
+            done
+          done
+          if [ "$found" = 0 ]; then
+            echo "::error::no suite matched openwrt/net/hysteria2-ppp/tests/*.sh"
+            exit 1
+          fi
+          echo "$found suite(s), each under dash, bash and BusyBox ash"
+
+  build:
+    name: Build ${{ matrix.name }}
+    needs: prepare
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { goos: linux, goarch: amd64, name: linux-amd64 }
+          - { goos: linux, goarch: arm64, name: linux-arm64 }
+          - { goos: linux, goarch: arm, goarm: "7", name: linux-arm }
+          - { goos: linux, goarch: arm, goarm: "5", name: linux-armv5 }
+          - { goos: linux, goarch: mipsle, name: linux-mipsle }
+          - { goos: linux, goarch: mipsle, gomips: softfloat, name: linux-mipsle-sf }
+          - { goos: linux, goarch: mips, name: linux-mips }
+          - { goos: linux, goarch: mips, gomips: softfloat, name: linux-mips-sf }
+          - { goos: linux, goarch: "386", name: linux-386 }
+          - { goos: windows, goarch: amd64, name: windows-amd64, ext: .exe }
+          - { goos: windows, goarch: arm64, name: windows-arm64, ext: .exe }
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27"
+          check-latest: true
+
+      - name: Build
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          GOARM: ${{ matrix.goarm }}
+          GOMIPS: ${{ matrix.gomips }}
+          CGO_ENABLED: "0"
+        run: |
+          PKG="github.com/apernet/hysteria/app/v2/cmd"
+          VERSION="${{ needs.prepare.outputs.version }}"
+          COMMIT=$(git rev-parse --short HEAD)
+          DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          TOOLCHAIN=$(go env GOVERSION)
+          LIB_VERSION=$(grep 'github.com/apernet/quic-go' core/go.mod | head -1 | awk '{print $2}')
+
+          APP_TYPE="dev"
+          if [ "${{ needs.prepare.outputs.is_release }}" = "true" ]; then
+            APP_TYPE="release"
+          fi
+
+          LDFLAGS="-X ${PKG}.appVersion=${VERSION}"
+          LDFLAGS="${LDFLAGS} -X ${PKG}.appDate=${DATE}"
+          LDFLAGS="${LDFLAGS} -X ${PKG}.appType=${APP_TYPE}"
+          LDFLAGS="${LDFLAGS} -X ${PKG}.appToolchain=${TOOLCHAIN}"
+          LDFLAGS="${LDFLAGS} -X ${PKG}.appCommit=${COMMIT}"
+          LDFLAGS="${LDFLAGS} -X ${PKG}.appPlatform=${{ matrix.goos }}"
+          LDFLAGS="${LDFLAGS} -X ${PKG}.appArch=${{ matrix.goarch }}"
+          LDFLAGS="${LDFLAGS} -X ${PKG}.libVersion=${LIB_VERSION}"
+
+          BUILD_FLAGS=""
+          if [ "${{ needs.prepare.outputs.is_release }}" = "true" ]; then
+            LDFLAGS="-s -w ${LDFLAGS}"
+            BUILD_FLAGS="-trimpath"
+          fi
+
+          go build -o "hysteria-${{ matrix.name }}${{ matrix.ext }}" \
+            -ldflags "${LDFLAGS}" ${BUILD_FLAGS} ./app
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hysteria-${{ matrix.name }}
+          path: hysteria-${{ matrix.name }}${{ matrix.ext }}
+          retention-days: ${{ needs.prepare.outputs.is_release == 'true' && 90 || 14 }}
+
+  release:
+    name: Release
+    needs: [prepare, test, shell, build]
+    if: needs.prepare.outputs.is_release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download binary artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: hysteria-*
+          path: build/
+          merge-multiple: true
+
+      - name: Generate hashes
+        run: |
+          cd build
+          sha256sum hysteria-* > hashes.txt
+
+      # Binaries only. The router packages are built once, in
+      # luunarrr/openwrt-feed, where all three share the single index apk wants;
+      # building them here as well would be the same work for an artifact nobody
+      # installs from. This release is still what the feed resolves its release
+      # channel against, so cutting one remains how a release reaches a router.
+      - name: Upload to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: build/*
+
+  publish-master:
+    name: Publish the master build
+    needs: [prepare, test, shell, build]
+    if: needs.prepare.outputs.is_release == 'false'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: publish-master
+      cancel-in-progress: false
+      queue: max
+    steps:
+      - name: Download the server binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: "hysteria-linux-{amd64,arm64}"
+          path: build/
+          merge-multiple: true
+
+      - name: Replace the master-build prerelease
+        working-directory: build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          tip=$(gh api "repos/$GH_REPO/git/ref/heads/master" --jq .object.sha)
+          if [ "$tip" != "$GITHUB_SHA" ]; then
+            echo "::notice::master is now at $tip, so this build is not published"
+            exit 0
+          fi
+          ls -l hysteria-linux-amd64 hysteria-linux-arm64
+          release=$(gh release list --limit 100 --json tagName --jq 'any(.[]; .tagName == "master-build")')
+          if [ "$release" = true ]; then
+            gh release delete master-build --yes
+          fi
+          tag=$(gh api "repos/$GH_REPO/git/matching-refs/tags/master-build" --jq 'any(.[]; .ref == "refs/tags/master-build")')
+          if [ "$tag" = true ]; then
+            gh api --method DELETE "repos/$GH_REPO/git/refs/tags/master-build"
+          fi
+          gh release create master-build \
+            --prerelease \
+            --target "$GITHUB_SHA" \
+            --title "Master build $VERSION" \
+            --notes "Built from commit $GITHUB_SHA." \
+            hysteria-linux-amd64 hysteria-linux-arm64
+
+  # Packaging for a router happens in luunarrr/openwrt-feed and nowhere else:
+  # apk verifies one binary index per repository line, so the three packages a
+  # router needs have to be built together to share one. This only says that
+  # something moved -- the feed resolves for itself what to build, because master
+  # can move again while it is running.
+  # "shell" is in needs for the same reason "test" is, and it is the half that
+  # ships without being compiled: everything under openwrt/net/hysteria2-ppp/files
+  # is copied onto a router verbatim, so a suite failure here is a defect that
+  # reaches a device the moment the feed rebuilds. A push to master is what tells
+  # the feed to rebuild.
+  dispatch-feed:
+    name: Rebuild the feed
+    needs: [prepare, test, shell]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Dispatch
+        env:
+          # GITHUB_TOKEN is scoped to this repository and cannot dispatch to
+          # another one, so this is a PAT with contents:write on the feed. It is
+          # held in a repository variable rather than a secret, and variables are
+          # not masked -- so register it with the runner before it is used, or
+          # any later step that dumps its environment puts a live token in a
+          # public log.
+          GH_TOKEN: ${{ secrets.FEED_DISPATCH_TOKEN }}
+          EVENT: ${{ needs.prepare.outputs.is_release == 'true' && 'release' || 'master' }}
+          SOURCE: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "::warning::FEED_DISPATCH_TOKEN is not set, so the feed will not rebuild"
+            exit 0
+          fi
+          echo "::add-mask::$GH_TOKEN"
+          gh api "repos/luunarrr/openwrt-feed/dispatches" \
+            -f "event_type=$EVENT" \
+            -f "client_payload[source]=$SOURCE" \
+            -f "client_payload[sha]=$SHA"
+
+  cleanup:
+    name: Cleanup old runs
+    needs: prepare
+    if: needs.prepare.outputs.is_release == 'false'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Delete old workflow runs
+        uses: Mattraks/delete-workflow-runs@v2
+        with:
+          token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          retain_days: 30
+          keep_minimum_runs: 5
