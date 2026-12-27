@@ -52,6 +52,7 @@ import (
 	"github.com/apernet/hysteria/extras/v2/realm"
 	"github.com/apernet/hysteria/extras/v2/sniff"
 	"github.com/apernet/hysteria/extras/v2/trafficlogger"
+	"github.com/apernet/hysteria/extras/v2/transport/faketcp"
 	eUtils "github.com/apernet/hysteria/extras/v2/utils"
 )
 
@@ -74,6 +75,7 @@ func init() {
 
 type serverConfig struct {
 	Listen                string                      `mapstructure:"listen"`
+	Transport             serverConfigTransport       `mapstructure:"transport"`
 	Realm                 serverConfigRealm           `mapstructure:"realm"`
 	Obfs                  serverConfigObfs            `mapstructure:"obfs"`
 	TLS                   *serverConfigTLS            `mapstructure:"tls"`
@@ -96,6 +98,15 @@ type serverConfig struct {
 	Masquerade            serverConfigMasquerade      `mapstructure:"masquerade"`
 	PPP                   pppServerConfig             `mapstructure:"ppp"`
 	Camouflage            *serverConfigCamouflage     `mapstructure:"camouflage"`
+}
+
+type serverConfigTransportFakeTCP struct {
+	Secret string `mapstructure:"secret"`
+}
+
+type serverConfigTransport struct {
+	Type    string                       `mapstructure:"type"`
+	FakeTCP serverConfigTransportFakeTCP `mapstructure:"faketcp"`
 }
 
 type pppServerConfig struct {
@@ -543,6 +554,18 @@ func (c *serverConfig) fillConn(hyConfig *server.Config) error {
 		}
 		return c.fillRealmConn(hyConfig, realmAddr)
 	}
+	dualMode := false
+	switch strings.ToLower(c.Transport.Type) {
+	case "", "udp":
+	case "dual":
+		if c.Mimic.Enabled {
+			return configError{Field: "mimic", Err: errors.New("cannot be used with dual transport")}
+		}
+		dualMode = true
+	default:
+		return configError{Field: "transport.type", Err: errors.New("unsupported transport type (expected udp or dual)")}
+	}
+
 	listenAddr := c.Listen
 	if listenAddr == "" {
 		listenAddr = defaultListenAddr
@@ -556,38 +579,66 @@ func (c *serverConfig) fillConn(hyConfig *server.Config) error {
 		return configError{Field: "listen", Err: err}
 	}
 	var packetConn net.PacketConn = conn
-	var cleanup io.Closer
+	var cleanups []io.Closer
+	closeAll := func() {
+		_ = packetConn.Close()
+		for i := len(cleanups) - 1; i >= 0; i-- {
+			_ = cleanups[i].Close()
+		}
+	}
 	if len(portUnion) > 0 {
-		cleanup, err = firewall.SetupUDPPortRedirect(uAddr, portUnion)
+		udpCleanup, err := firewall.SetupUDPPortRedirect(uAddr, portUnion)
 		if err != nil {
-			_ = conn.Close()
+			closeAll()
 			return configError{Field: "listen", Err: err}
 		}
+		if udpCleanup != nil {
+			cleanups = append(cleanups, udpCleanup)
+		}
+	}
+	if dualMode {
+		ftSecrets, err := c.fakeTCPSecrets()
+		if err != nil {
+			closeAll()
+			return err
+		}
+		ftConn, err := faketcp.ListenServer(uAddr, faketcp.ServerConfig{Secrets: ftSecrets})
+		if err != nil {
+			closeAll()
+			return configError{Field: "transport", Err: err}
+		}
+		packetConn = faketcp.NewDualPacketConn(conn, ftConn)
+		if len(portUnion) > 0 {
+			tcpCleanup, err := firewall.SetupTCPPortRedirect(uAddr, portUnion)
+			if err != nil {
+				closeAll()
+				return configError{Field: "listen", Err: err}
+			}
+			if tcpCleanup != nil {
+				cleanups = append(cleanups, tcpCleanup)
+			}
+		}
+		hyConfig.QUICConfig.DisableGSO = true
+	}
+	var cleanup io.Closer
+	if len(cleanups) > 0 {
+		cleanup = multiCloser(cleanups)
 	}
 	if c.Camouflage != nil {
 		if obfsType := strings.ToLower(c.Obfs.Type); obfsType != "" && obfsType != "plain" {
-			_ = conn.Close()
-			if cleanup != nil {
-				_ = cleanup.Close()
-			}
+			closeAll()
 			return configError{Field: "camouflage", Err: errors.New("camouflage cannot be combined with obfs, which hides the QUIC header the filter inspects")}
 		}
 		filterConn, err := c.buildCamouflageFilter(packetConn)
 		if err != nil {
-			_ = conn.Close()
-			if cleanup != nil {
-				_ = cleanup.Close()
-			}
+			closeAll()
 			return err
 		}
 		hyConfig.Conn = filterConn
 	} else {
 		wrapped, err := c.wrapObfs(packetConn)
 		if err != nil {
-			_ = conn.Close()
-			if cleanup != nil {
-				_ = cleanup.Close()
-			}
+			closeAll()
 			return err
 		}
 		hyConfig.Conn = wrapped
@@ -595,6 +646,54 @@ func (c *serverConfig) fillConn(hyConfig *server.Config) error {
 	hyConfig.Cleanup = cleanup
 
 	return nil
+}
+
+type multiCloser []io.Closer
+
+func (m multiCloser) Close() error {
+	var errs []error
+	for i := len(m) - 1; i >= 0; i-- {
+		if m[i] != nil {
+			errs = append(errs, m[i].Close())
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (c *serverConfig) fakeTCPSecrets() ([][]byte, error) {
+	if c.Transport.FakeTCP.Secret != "" {
+		psk, err := base64.StdEncoding.DecodeString(c.Transport.FakeTCP.Secret)
+		if err != nil {
+			return nil, configError{Field: "transport.faketcp.secret", Err: err}
+		}
+		return [][]byte{psk}, nil
+	}
+	if c.Camouflage != nil && len(c.Camouflage.Secrets) > 0 {
+		out := make([][]byte, 0, len(c.Camouflage.Secrets))
+		for label, b64 := range c.Camouflage.Secrets {
+			psk, err := base64.StdEncoding.DecodeString(b64)
+			if err != nil {
+				return nil, configError{Field: "camouflage.secrets." + label, Err: err}
+			}
+			out = append(out, psk)
+		}
+		return out, nil
+	}
+	switch strings.ToLower(c.Auth.Type) {
+	case "password":
+		if c.Auth.Password != "" {
+			return [][]byte{camo.DerivePSK(c.Auth.Password)}, nil
+		}
+	case "userpass":
+		if len(c.Auth.UserPass) > 0 {
+			out := make([][]byte, 0, len(c.Auth.UserPass))
+			for user, pass := range c.Auth.UserPass {
+				out = append(out, camo.DerivePSK(strings.ToLower(user)+":"+pass))
+			}
+			return out, nil
+		}
+	}
+	return nil, nil
 }
 
 func parseServerRealmAddr(listen string) (*realm.Addr, bool, error) {
@@ -611,6 +710,9 @@ func parseServerRealmAddr(listen string) (*realm.Addr, bool, error) {
 func (c *serverConfig) fillRealmConn(hyConfig *server.Config, addr *realm.Addr) error {
 	if c.Camouflage != nil {
 		return configError{Field: "camouflage", Err: errors.New("camouflage is not supported in realm mode")}
+	}
+	if tr := strings.ToLower(c.Transport.Type); tr != "" && tr != "udp" {
+		return configError{Field: "transport.type", Err: errors.New("dual transport is not supported in realm mode")}
 	}
 	logger.Debug("realm server mode detected",
 		zap.String("realm", addr.RealmID),

@@ -107,8 +107,8 @@ type pppdInvocation struct {
 	fallbackMRU int
 }
 
-func clientPPP(config pppConfig, c client.Client, salamander bool) error {
-	inv, err := clientPPPDInvocation(config, c.RemoteAddr(), salamander)
+func clientPPP(config pppConfig, c client.Client, salamander bool, extraOverhead ...int) error {
+	inv, err := clientPPPDInvocation(config, c.RemoteAddr(), salamander, extraOverhead...)
 	if err != nil {
 		return err
 	}
@@ -289,7 +289,7 @@ func checkSSTPHelperWithin(path, field string, timeout time.Duration) error {
 	return configError{Field: field, Err: unsupported}
 }
 
-func clientPPPDInvocation(config pppConfig, remoteAddr net.Addr, salamander bool) (pppdInvocation, error) {
+func clientPPPDInvocation(config pppConfig, remoteAddr net.Addr, salamander bool, extraOverhead ...int) (pppdInvocation, error) {
 	noSpawn := false
 	switch strings.ToLower(config.Mode) {
 	case "", "local":
@@ -344,10 +344,15 @@ func clientPPPDInvocation(config pppConfig, remoteAddr net.Addr, salamander bool
 					"mru", strconv.Itoa(linkMRU),
 				}
 			}
+			var overhead int
+			if len(extraOverhead) > 0 {
+				overhead = extraOverhead[0]
+			}
 			fallbackMRU = pppbridge.AutoPPPMTU(pppbridge.MTUParams{
-				RemoteAddr:  remoteAddr,
-				Salamander:  salamander,
-				DataStreams: config.DataStreams,
+				RemoteAddr:    remoteAddr,
+				Salamander:    salamander,
+				DataStreams:   config.DataStreams,
+				ExtraOverhead: overhead,
 			})
 		}
 	}

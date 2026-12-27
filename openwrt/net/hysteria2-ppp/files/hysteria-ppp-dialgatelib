@@ -1204,11 +1204,22 @@ _hysteria_dialgate_since_of() {
 # A daemon that says it cannot probe what governs the interface refuses the hold
 # too, with "cannot_measure": the sweeper would release such a hold on its next
 # pass, and a hold taken to be dropped is an interface restarted for nothing.
+# hysteria_dialgate_confirmed succeeds when a connectivityd verdict confirms
+# the uplink has working reachability without a captive portal: either full
+# global internet or China mainland domestic reachability (holding only when
+# domestic connectivity is unreachable or behind a captive portal).
+hysteria_dialgate_confirmed() {
+	case "$1" in
+	full | chinamainland) return 0 ;;
+	esac
+	return 1
+}
+
 hysteria_dialgate_close() {
 	local config="$1" uplink="$2" state="$3"
 	local file since gov
 
-	if [ "$state" = full ]; then
+	if hysteria_dialgate_confirmed "$state"; then
 		echo confirmed
 		return 1
 	fi
@@ -1236,7 +1247,7 @@ hysteria_dialgate_close() {
 		echo invalid_gate
 		return 1
 	}
-	if [ -z "$gov" ] && [ "$(hysteria_dialgate_global_state)" = full ]; then
+	if [ -z "$gov" ] && hysteria_dialgate_confirmed "$(hysteria_dialgate_global_state)"; then
 		echo confirmed
 		return 1
 	fi
@@ -1561,7 +1572,7 @@ hysteria_dialgate_wait() {
 		fi
 
 		state=$(hysteria_dialgate_verdict "$uplink")
-		if [ "$state" = full ]; then
+		if hysteria_dialgate_confirmed "$state"; then
 			ended=full
 			break
 		fi
@@ -1728,7 +1739,7 @@ _hysteria_dialgate_sweep_held() {
 	fi
 
 	state=$(hysteria_dialgate_verdict "$gov")
-	if [ "$state" = full ]; then
+	if hysteria_dialgate_confirmed "$state"; then
 		hysteria_dialgate_open "$config" || return 0
 		hysteria_dialgate_log notice \
 			"$config: released, ${gov:-an uplink} is confirmed working"

@@ -43,6 +43,7 @@ import (
 	"github.com/apernet/hysteria/extras/v2/correctnet"
 	"github.com/apernet/hysteria/extras/v2/obfs"
 	"github.com/apernet/hysteria/extras/v2/realm"
+	"github.com/apernet/hysteria/extras/v2/transport/faketcp"
 	"github.com/apernet/hysteria/extras/v2/transport/udphop"
 )
 
@@ -165,9 +166,15 @@ type clientConfigTransportUDP struct {
 	MaxHopInterval time.Duration `mapstructure:"maxHopInterval"`
 }
 
+type clientConfigTransportFakeTCP struct {
+	SNI    string `mapstructure:"sni"`
+	Secret string `mapstructure:"secret"`
+}
+
 type clientConfigTransport struct {
-	Type string                   `mapstructure:"type"`
-	UDP  clientConfigTransportUDP `mapstructure:"udp"`
+	Type    string                       `mapstructure:"type"`
+	UDP     clientConfigTransportUDP     `mapstructure:"udp"`
+	FakeTCP clientConfigTransportFakeTCP `mapstructure:"faketcp"`
 }
 
 type clientConfigObfsSalamander struct {
@@ -330,6 +337,33 @@ func (c *clientConfig) fillConnFactory(hyConfig *client.Config) error {
 			network := udpNetworkFromAddr(hyConfig.ServerAddr)
 			openInner = func() (net.PacketConn, error) {
 				return so.ListenUDPAddrNetwork(network, nil)
+			}
+		}
+	case "faketcp":
+		if c.Mimic.Enabled {
+			return configError{Field: "mimic", Err: errors.New("cannot be used with faketcp transport")}
+		}
+		psk, err := c.fakeTCPPSK()
+		if err != nil {
+			return err
+		}
+		ftCfg := faketcp.ClientConfig{
+			FakeSNI: strings.TrimSpace(c.Transport.FakeTCP.SNI),
+			PSK:     psk,
+			Control: so.ApplyToRawConn,
+		}
+		if hyConfig.ServerAddr.Network() == "udphop" {
+			hopAddr := hyConfig.ServerAddr.(*udphop.UDPHopAddr)
+			hint := &net.UDPAddr{IP: hopAddr.IP, Port: 443}
+			openInner = func() (net.PacketConn, error) {
+				return udphop.NewUDPHopPacketConn(hopAddr, hopInterval, func() (net.PacketConn, error) {
+					return faketcp.DialClient(hint, ftCfg)
+				})
+			}
+		} else {
+			target := hyConfig.ServerAddr
+			openInner = func() (net.PacketConn, error) {
+				return faketcp.DialClient(target, ftCfg)
 			}
 		}
 	default:
@@ -520,9 +554,46 @@ func (c *clientConfig) fillTLSConfig(hyConfig *client.Config) error {
 	return nil
 }
 
+func (c *clientConfig) fakeTCPPSK() ([]byte, error) {
+	if strings.TrimSpace(c.Transport.FakeTCP.SNI) == "" {
+		return nil, nil
+	}
+	if c.Transport.FakeTCP.Secret != "" {
+		psk, err := base64.StdEncoding.DecodeString(c.Transport.FakeTCP.Secret)
+		if err != nil {
+			return nil, configError{Field: "transport.faketcp.secret", Err: err}
+		}
+		return psk, nil
+	}
+	if c.Camouflage != nil && c.Camouflage.Secret != "" {
+		psk, err := base64.StdEncoding.DecodeString(c.Camouflage.Secret)
+		if err != nil {
+			return nil, configError{Field: "camouflage.secret", Err: err}
+		}
+		return psk, nil
+	}
+	if c.Auth != "" {
+		return camo.DerivePSK(c.Auth), nil
+	}
+	return nil, nil
+}
+
+func (c *clientConfig) transportExtraOverhead() int {
+	if !strings.EqualFold(c.Transport.Type, "faketcp") {
+		return 0
+	}
+	if strings.TrimSpace(c.Transport.FakeTCP.SNI) != "" {
+		return faketcp.OverheadTLS
+	}
+	return faketcp.OverheadPlain
+}
+
 func (c *clientConfig) validateMimic() error {
 	if !c.Mimic.Enabled {
 		return nil
+	}
+	if strings.EqualFold(c.Transport.Type, "faketcp") {
+		return configError{Field: "mimic", Err: errors.New("cannot be used with faketcp transport")}
 	}
 	// Mimic matches traffic by a single ip:port. Port hopping moves the server
 	// port over a range, which would need one filter per port.
@@ -543,9 +614,9 @@ func (c *clientConfig) fillQUICConfig(hyConfig *client.Config) error {
 		KeepAlivePeriod:                c.QUIC.KeepAlivePeriod,
 		DisablePathMTUDiscovery:        c.QUIC.DisablePathMTUDiscovery,
 		DisableChromeParrot:            c.QUIC.DisableChromeParrot,
-		// Mimic rewrites packets after they leave the socket, which corrupts
-		// every segment but the first of a GSO batch.
-		DisableGSO: c.Mimic.Enabled,
+		// Mimic and Fake-TCP packetize each QUIC datagram individually, which is
+		// incompatible with coalesced UDP GSO batches.
+		DisableGSO: c.Mimic.Enabled || strings.EqualFold(c.Transport.Type, "faketcp"),
 	}
 	return nil
 }
@@ -609,6 +680,12 @@ func (c *clientConfig) URI() string {
 	case "gecko":
 		q.Set("obfs", "gecko")
 		q.Set("obfs-password", c.Obfs.Gecko.Password)
+	}
+	if strings.EqualFold(c.Transport.Type, "faketcp") {
+		q.Set("transport", "faketcp")
+		if c.Transport.FakeTCP.SNI != "" {
+			q.Set("faketcp-sni", c.Transport.FakeTCP.SNI)
+		}
 	}
 	if c.TLS.SNI != "" {
 		q.Set("sni", c.TLS.SNI)
@@ -679,6 +756,12 @@ func (c *clientConfig) parseURI() bool {
 			c.Obfs.Gecko.Password = q.Get("obfs-password")
 		}
 	}
+	if trType := q.Get("transport"); trType != "" {
+		c.Transport.Type = trType
+	}
+	if ftSNI := q.Get("faketcp-sni"); ftSNI != "" {
+		c.Transport.FakeTCP.SNI = ftSNI
+	}
 	if sni := q.Get("sni"); sni != "" {
 		c.TLS.SNI = sni
 	}
@@ -740,6 +823,9 @@ func (c *clientConfig) parseRealmAddr() (*realm.Addr, bool, error) {
 func (c *clientConfig) realmConfig(addr *realm.Addr) (*client.Config, error) {
 	if c.Camouflage != nil {
 		return nil, configError{Field: "camouflage", Err: errors.New("camouflage is not supported in realm mode")}
+	}
+	if tr := strings.ToLower(c.Transport.Type); tr != "" && tr != "udp" {
+		return nil, configError{Field: "transport.type", Err: errors.New("faketcp transport is not supported in realm mode")}
 	}
 	logger.Debug("realm client mode detected",
 		zap.String("realm", addr.RealmID),
@@ -1175,8 +1261,9 @@ func runClient(v *viper.Viper) {
 		})
 	}
 	if config.PPP != nil {
+		extraOverhead := config.transportExtraOverhead()
 		runner.Add("PPP", func() error {
-			return clientPPP(*config.PPP, c, strings.EqualFold(config.Obfs.Type, "salamander"))
+			return clientPPP(*config.PPP, c, strings.EqualFold(config.Obfs.Type, "salamander"), extraOverhead)
 		})
 	}
 

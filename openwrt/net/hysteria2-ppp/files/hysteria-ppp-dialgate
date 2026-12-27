@@ -272,7 +272,7 @@ apply_one() {
 
 	file=$(hysteria_dialgate_file "$config")
 
-	if [ "$state" != full ]; then
+	if ! hysteria_dialgate_confirmed "$state"; then
 		if reason=$(hysteria_dialgate_close "$config" "$uplink" "$state"); then
 			if [ -z "$reason" ]; then
 				_hysteria_read_kv "$file" gate_ 2>/dev/null
@@ -300,7 +300,7 @@ apply_one() {
 
 	[ -f "$file" ] || return 0
 	_hysteria_read_kv "$file" gate_ 2>/dev/null
-	[ "$(hysteria_dialgate_verdict "$gate_uplink")" = full ] || return 0
+	hysteria_dialgate_confirmed "$(hysteria_dialgate_verdict "$gate_uplink")" || return 0
 
 	if hysteria_dialgate_open "$config"; then
 		log notice "$config: released, ${gate_uplink:-an uplink} is confirmed working"

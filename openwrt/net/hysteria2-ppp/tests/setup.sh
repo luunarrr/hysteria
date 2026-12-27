@@ -927,6 +927,17 @@ has "14j. slot 1 YAML receives pre-derived camouflage.secret" \
 	"$(said "$RUN/hysteria-$CFG-1.yaml")" "  secret: 'QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE=';"
 has "14k. slot 2 YAML receives pre-derived camouflage.secret" \
 	"$(said "$RUN/hysteria-$CFG-2.yaml")" "  secret: 'QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE=';"
+
+fresh
+rm -f "$BIN/hysteria2-ppp.derive_seen"
+printf '%s\n' 'QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI=' > "$BIN/hysteria2-ppp.derive_out"
+json_add_string transport 'dual'
+json_add_string faketcp_sni 'www.bing.com'
+run_setup
+chk "14l. Fake-TCP with Fake-SNI and no camouflage pre-derives PSK once" \
+	"$SETUP_RC|$(wc -l < "$BIN/hysteria2-ppp.derive_seen" | tr -d ' ')" "0|1"
+has "14m. Fake-TCP slot YAML receives pre-derived faketcp.secret" \
+	"$(said "$RUN/hysteria-$CFG-2.yaml")" "    secret: 'QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI=';"
 rm -f "$BIN/hysteria2-ppp.derive_out" "$BIN/hysteria2-ppp.derive_seen"
 
 DONE=1

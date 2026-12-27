@@ -21,6 +21,9 @@ transport:
     hopInterval: 30s
     minHopInterval: 10s
     maxHopInterval: 50s
+  faketcp:
+    sni: www.bing.com
+    secret: "ZmFrZXRjcC1zZWNyZXQta2V5LTMyLWJ5dGVzLWxvbmc="
 
 obfs:
   type: salamander

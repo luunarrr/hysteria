@@ -54,6 +54,10 @@ func TestClientConfig(t *testing.T) {
 				MinHopInterval: 10 * time.Second,
 				MaxHopInterval: 50 * time.Second,
 			},
+			FakeTCP: clientConfigTransportFakeTCP{
+				SNI:    "www.bing.com",
+				Secret: "ZmFrZXRjcC1zZWNyZXQta2V5LTMyLWJ5dGVzLWxvbmc=",
+			},
 		},
 		Obfs: clientConfigObfs{
 			Type: "salamander",
@@ -251,6 +255,20 @@ func TestClientConfigURI(t *testing.T) {
 					Type: "gecko",
 					Gecko: clientConfigObfsGecko{
 						Password: "hidden",
+					},
+				},
+			},
+		},
+		{
+			uri:   "hysteria2://pw@tcp.example.com:443/?faketcp-sni=www.bing.com&transport=faketcp",
+			uriOK: true,
+			config: &clientConfig{
+				Server: "tcp.example.com:443",
+				Auth:   "pw",
+				Transport: clientConfigTransport{
+					Type: "faketcp",
+					FakeTCP: clientConfigTransportFakeTCP{
+						SNI: "www.bing.com",
 					},
 				},
 			},
@@ -600,5 +618,44 @@ func TestClientFillCamouflage(t *testing.T) {
 			net.ParseIP(serverIP), hyConfig.QUICConfig.InitialDestConnectionID, 0)
 		assert.True(t, res.Matched())
 		assert.Equal(t, "password", res.Label)
+	})
+}
+
+func TestClientFakeTCPConfigValidation(t *testing.T) {
+	t.Run("extra overhead reflects plain vs fake-sni", func(t *testing.T) {
+		c := clientConfig{}
+		assert.Zero(t, c.transportExtraOverhead())
+		c.Transport.Type = "faketcp"
+		assert.Equal(t, 14, c.transportExtraOverhead())
+		c.Transport.FakeTCP.SNI = "www.bing.com"
+		assert.Equal(t, 17, c.transportExtraOverhead())
+	})
+
+	t.Run("fake-sni psk derived from auth or explicit secret", func(t *testing.T) {
+		c := clientConfig{
+			Auth: "alice:hunter2",
+			Transport: clientConfigTransport{
+				Type:    "faketcp",
+				FakeTCP: clientConfigTransportFakeTCP{SNI: "www.bing.com"},
+			},
+		}
+		psk, err := c.fakeTCPPSK()
+		assert.NoError(t, err)
+		assert.Equal(t, camo.DerivePSK("alice:hunter2"), psk)
+
+		c.Transport.FakeTCP.Secret = "not!base64"
+		_, err = c.fakeTCPPSK()
+		assert.ErrorContains(t, err, "transport.faketcp.secret")
+	})
+
+	t.Run("rejects faketcp combined with mimic", func(t *testing.T) {
+		c := clientConfig{
+			Server:    "203.0.113.1:443",
+			Transport: clientConfigTransport{Type: "faketcp"},
+			Mimic:     mimicConfig{Enabled: true},
+		}
+		assert.ErrorContains(t, c.validateMimic(), "cannot be used with faketcp")
+		_, err := c.Config()
+		assert.ErrorContains(t, err, "cannot be used with faketcp")
 	})
 }

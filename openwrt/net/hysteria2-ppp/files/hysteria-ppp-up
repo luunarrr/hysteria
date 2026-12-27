@@ -32,6 +32,7 @@ elif [ -n "$HYSTERIA_GATE" ]; then
 	rm -f "$HYSTERIA_GATE"
 fi
 [ -n "$HYSTERIA_FLOOR" ] && rm -f "$HYSTERIA_FLOOR"
+[ -n "$HYSTERIA_ROTOR" ] && rm -f "$HYSTERIA_ROTOR"
 if [ -n "$HYSTERIA_TUNDNS" ] && { [ -n "$DNS1" ] || [ -n "$DNS2" ]; }; then
 	hy_tundns_tmp="$HYSTERIA_TUNDNS.$$"
 	rm -f "$hy_tundns_tmp"

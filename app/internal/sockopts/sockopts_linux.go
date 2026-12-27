@@ -5,6 +5,7 @@ package sockopts
 import (
 	"fmt"
 	"net"
+	"syscall"
 	"time"
 
 	"golang.org/x/exp/constraints"
@@ -21,11 +22,7 @@ func init() {
 	fdControlUnixSocketFunc = fdControlUnixSocketImpl
 }
 
-func controlUDPConn(c *net.UDPConn, cb func(fd int) error) (err error) {
-	rconn, err := c.SyscallConn()
-	if err != nil {
-		return err
-	}
+func controlRawConn(rconn syscall.RawConn, cb func(fd int) error) (err error) {
 	cerr := rconn.Control(func(fd uintptr) {
 		err = cb(int(fd))
 	})
@@ -39,20 +36,28 @@ func controlUDPConn(c *net.UDPConn, cb func(fd int) error) (err error) {
 	return err
 }
 
-func bindInterfaceImpl(c *net.UDPConn, device string) error {
-	return controlUDPConn(c, func(fd int) error {
+func controlUDPConn(c *net.UDPConn, cb func(fd int) error) error {
+	rconn, err := c.SyscallConn()
+	if err != nil {
+		return err
+	}
+	return controlRawConn(rconn, cb)
+}
+
+func bindInterfaceImpl(c syscall.RawConn, device string) error {
+	return controlRawConn(c, func(fd int) error {
 		return unix.BindToDevice(fd, device)
 	})
 }
 
-func firewallMarkImpl(c *net.UDPConn, fwmark uint32) error {
-	return controlUDPConn(c, func(fd int) error {
+func firewallMarkImpl(c syscall.RawConn, fwmark uint32) error {
+	return controlRawConn(c, func(fd int) error {
 		return unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_MARK, int(fwmark))
 	})
 }
 
-func fdControlUnixSocketImpl(c *net.UDPConn, path string) error {
-	return controlUDPConn(c, func(fd int) error {
+func fdControlUnixSocketImpl(c syscall.RawConn, path string) error {
+	return controlRawConn(c, func(fd int) error {
 		socketFd, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM, 0)
 		if err != nil {
 			return fmt.Errorf("failed to create unix socket: %w", err)

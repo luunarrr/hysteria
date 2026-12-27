@@ -28,6 +28,12 @@ func TestServerConfig(t *testing.T) {
 	assertAllFieldsSet(t, config, "server")
 	assert.Equal(t, config, serverConfig{
 		Listen: ":8443",
+		Transport: serverConfigTransport{
+			Type: "dual",
+			FakeTCP: serverConfigTransportFakeTCP{
+				Secret: "ZmFrZXRjcC1zZWNyZXQta2V5LTMyLWJ5dGVzLWxvbmc=",
+			},
+		},
 		Realm: serverConfigRealm{
 			STUNServers:       []string{"stun1.example.com:3478", "stun2.example.com:3478"},
 			STUNTimeout:       6 * time.Second,
@@ -526,5 +532,38 @@ func TestServerCamouflageSecrets(t *testing.T) {
 			_, err := config.camouflageSecrets()
 			assert.ErrorContains(t, err, "cannot be derived from auth type", "auth type %q", authType)
 		}
+	})
+}
+
+func TestServerTransportValidationAndSecrets(t *testing.T) {
+	t.Run("faketcp-only rejected on server because UDP is mandatory", func(t *testing.T) {
+		c := serverConfig{
+			Listen:    "127.0.0.1:0",
+			Transport: serverConfigTransport{Type: "faketcp"},
+		}
+		err := c.fillConn(&server.Config{})
+		assert.ErrorContains(t, err, "expected udp or dual")
+	})
+
+	t.Run("dual rejected with mimic", func(t *testing.T) {
+		c := serverConfig{
+			Listen:    "127.0.0.1:0",
+			Transport: serverConfigTransport{Type: "dual"},
+			Mimic:     mimicConfig{Enabled: true},
+		}
+		err := c.fillConn(&server.Config{})
+		assert.ErrorContains(t, err, "cannot be used with dual transport")
+	})
+
+	t.Run("derives fake-sni secrets from userpass auth", func(t *testing.T) {
+		c := serverConfig{
+			Auth: serverConfigAuth{
+				Type:     "userpass",
+				UserPass: map[string]string{"Alice": "hunter2"},
+			},
+		}
+		secrets, err := c.fakeTCPSecrets()
+		assert.NoError(t, err)
+		assert.Equal(t, [][]byte{camo.DerivePSK("alice:hunter2")}, secrets)
 	})
 }

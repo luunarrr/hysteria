@@ -413,6 +413,41 @@ hysteria_normalize_bandwidth() {
 	return 0
 }
 
+# hysteria_normalize_transport normalizes option transport into HY_TRANSPORT_MODE:
+#   empty / udp                  -> udp
+#   dual / both                  -> dual
+#   faketcp / fake-tcp / tcp     -> faketcp
+hysteria_normalize_transport() {
+	HY_TRANSPORT_MODE=""
+	case "$1" in
+	"" | udp | UDP) HY_TRANSPORT_MODE=udp ;;
+	dual | DUAL | both | BOTH) HY_TRANSPORT_MODE=dual ;;
+	faketcp | FAKETCP | fake-tcp | tcp) HY_TRANSPORT_MODE=faketcp ;;
+	*) return 1 ;;
+	esac
+	return 0
+}
+
+# hysteria_faketcp_probe_port picks the TCP port probed during DNS discovery:
+# explicit faketcp_port if set, else the server's own numeric port, else 443.
+hysteria_faketcp_probe_port() {
+	local srv="$1" port=""
+	if [ -n "$faketcp_port" ]; then
+		echo "$faketcp_port"
+		return 0
+	fi
+	case "$srv" in
+	\[*\]:*) port="${srv#*]:}" ;;
+	\[*\] | *:*:*) port="" ;;
+	*:*) port="${srv##*:}" ;;
+	esac
+	if hysteria_valid_port "$port"; then
+		echo "$port"
+	else
+		echo "443"
+	fi
+}
+
 hysteria_validate() {
 	case "$obfs_type" in
 	"" | plain) ;;
@@ -456,6 +491,16 @@ hysteria_validate() {
 
 	if ! hysteria_normalize_bandwidth "$bandwidth_up" || ! hysteria_normalize_bandwidth "$bandwidth_down"; then
 		echo "BANDWIDTH_INVALID"
+		return 1
+	fi
+
+	local HY_TRANSPORT_MODE=""
+	if ! hysteria_normalize_transport "$transport"; then
+		echo "TRANSPORT_INVALID"
+		return 1
+	fi
+	if [ -n "$faketcp_port" ] && ! hysteria_valid_port "$faketcp_port"; then
+		echo "FAKETCP_PORT_INVALID"
 		return 1
 	fi
 
@@ -509,7 +554,9 @@ hysteria_validate() {
 hysteria_write_config() {
 	local file="$1"
 	local srv="$2"
-	local origin="$3"
+	local origin="${3:-}"
+	local slot_transport="${4:-}"
+	local strip_hop="${5:-0}"
 	local eff_sni="${sni:-$origin}"
 	local HY_HOP_SINGLE="" HY_HOP_MIN="" HY_HOP_MAX="" HY_DUR_SEC="" HY_DUR_NORM=""
 
@@ -526,7 +573,26 @@ hysteria_write_config() {
 		[ -n "$ca" ] && echo "  ca: $(hysteria_yaml_quote "$ca")" >> "$file"
 	fi
 
-	if [ -n "$hop_interval" ]; then
+	if [ "$slot_transport" = "faketcp" ]; then
+		echo "transport:" >> "$file"
+		echo "  type: faketcp" >> "$file"
+		if [ -n "$hop_interval" ] && [ "$strip_hop" != 1 ]; then
+			echo "  udp:" >> "$file"
+			if hysteria_parse_hop_interval "$hop_interval" && [ -n "$HY_HOP_MIN" ]; then
+				echo "    minHopInterval: $(hysteria_yaml_quote "$HY_HOP_MIN")" >> "$file"
+				echo "    maxHopInterval: $(hysteria_yaml_quote "$HY_HOP_MAX")" >> "$file"
+			elif [ -n "$HY_HOP_SINGLE" ]; then
+				echo "    hopInterval: $(hysteria_yaml_quote "$HY_HOP_SINGLE")" >> "$file"
+			else
+				echo "    hopInterval: $(hysteria_yaml_quote "$hop_interval")" >> "$file"
+			fi
+		fi
+		if [ -n "$faketcp_sni" ] || [ -n "$faketcp_secret" ]; then
+			echo "  faketcp:" >> "$file"
+			[ -n "$faketcp_sni" ] && echo "    sni: $(hysteria_yaml_quote "$faketcp_sni")" >> "$file"
+			[ -n "$faketcp_secret" ] && echo "    secret: $(hysteria_yaml_quote "$faketcp_secret")" >> "$file"
+		fi
+	elif [ -n "$hop_interval" ]; then
 		echo "transport:" >> "$file"
 		echo "  type: udp" >> "$file"
 		echo "  udp:" >> "$file"
@@ -602,6 +668,7 @@ hysteria_write_config() {
 	# hysteria_learned_mru.
 	echo "  mtu: $mtu" >> "$file"
 	[ -n "$origin" ] && echo "# origin: $origin" >> "$file"
+	[ -n "$slot_transport" ] && echo "# transport: $slot_transport" >> "$file"
 
 	return 0
 }
@@ -630,6 +697,10 @@ proto_hysteria_init_config() {
 	proto_config_add_string "dns_server"
 	proto_config_add_boolean "port_hop_enabled"
 	proto_config_add_string "port_hop_range"
+	proto_config_add_string "transport"
+	proto_config_add_string "faketcp_port"
+	proto_config_add_string "faketcp_sni"
+	proto_config_add_string "faketcp_secret"
 	proto_config_add_string "multilink"
 	proto_config_add_string "max_links"
 	proto_config_add_string "endpoint"
@@ -1165,12 +1236,14 @@ proto_hysteria_setup() {
 	local obfs_gecko_min_size obfs_gecko_max_size
 	local bandwidth_up bandwidth_down hop_interval fast_open data_streams
 	local dns_discovery dns_server port_hop_enabled port_hop_range
+	local transport faketcp_port faketcp_sni faketcp_secret
 	local camouflage_enabled camouflage_secret camouflage_server_ip config_file
 	local multilink max_links endpoint bundle username password keepalive pppd_options
 	json_get_vars server auth sni insecure pin_sha256 ca obfs_type obfs_password \
 		obfs_gecko_min_size obfs_gecko_max_size \
 		bandwidth_up bandwidth_down hop_interval fast_open data_streams \
 		dns_discovery dns_server port_hop_enabled port_hop_range \
+		transport faketcp_port faketcp_sni faketcp_secret \
 		camouflage_enabled camouflage_secret camouflage_server_ip config_file \
 		multilink max_links endpoint bundle username password keepalive pppd_options
 
@@ -1180,9 +1253,18 @@ proto_hysteria_setup() {
 	[ -n "$dns_server" ] || dns_server=$( { config_load network && config_get "$config" dns_server; } 2>/dev/null )
 	[ -n "$port_hop_enabled" ] || port_hop_enabled=$( { config_load network && config_get "$config" port_hop_enabled; } 2>/dev/null )
 	[ -n "$port_hop_range" ] || port_hop_range=$( { config_load network && config_get "$config" port_hop_range; } 2>/dev/null )
+	[ -n "$transport" ] || transport=$( { config_load network && config_get "$config" transport; } 2>/dev/null )
+	[ -n "$faketcp_port" ] || faketcp_port=$( { config_load network && config_get "$config" faketcp_port; } 2>/dev/null )
+	[ -n "$faketcp_sni" ] || faketcp_sni=$( { config_load network && config_get "$config" faketcp_sni; } 2>/dev/null )
+	[ -n "$faketcp_secret" ] || faketcp_secret=$( { config_load network && config_get "$config" faketcp_secret; } 2>/dev/null )
 	[ -n "$max_links" ] || max_links=$( { config_load network && config_get "$config" max_links; } 2>/dev/null )
 	[ -n "$bandwidth_up" ] || bandwidth_up=$( { config_load network && config_get "$config" bandwidth_up; } 2>/dev/null )
 	[ -n "$bandwidth_down" ] || bandwidth_down=$( { config_load network && config_get "$config" bandwidth_down; } 2>/dev/null )
+
+	local HY_TRANSPORT_MODE="" transport_mode="udp"
+	if hysteria_normalize_transport "$transport"; then
+		transport_mode="$HY_TRANSPORT_MODE"
+	fi
 
 	hysteria_extra_servers=""
 	hysteria_extra_count=0
@@ -1208,7 +1290,7 @@ proto_hysteria_setup() {
 		;;
 	esac
 
-	if [ "$dns_discovery" = 1 ] && [ -n "$config_file" ]; then
+	if { [ "$dns_discovery" = 1 ] || [ "$transport_mode" != "udp" ]; } && [ -n "$config_file" ]; then
 		proto_notify_error "$config" "MLPPP_CONFIG_FILE_CONFLICT"
 		proto_block_restart "$config"
 		return 1
@@ -1327,6 +1409,11 @@ proto_hysteria_setup() {
 			if derived_psk=$(hysteria_pre_derive_psk "$auth"); then
 				camouflage_secret="$derived_psk"
 			fi
+		elif [ "$camouflage_enabled" != 1 ] && [ "$transport_mode" != "udp" ] &&
+			[ -n "$faketcp_sni" ] && [ -z "$faketcp_secret" ]; then
+			if derived_psk=$(hysteria_pre_derive_psk "$auth"); then
+				faketcp_secret="$derived_psk"
+			fi
 		fi
 	fi
 
@@ -1338,8 +1425,10 @@ proto_hysteria_setup() {
 		local resolve_cfg="/var/run/hysteria-$config-resolve.yaml"
 		local resolved_out="" resolve_rc=0 n=1 total_discovered=0
 		local disc_addr disc_origin tab_char disc_entries="" disc_key="" disc_hop=""
+		local eff_ft_port="" ft_addr="" ft_strip_hop=0
 		tab_char=$(printf '\t')
 		[ "$port_hop_enabled" = 1 ] && disc_hop="$port_hop_range"
+		[ "$transport_mode" != "udp" ] && eff_ft_port=$(hysteria_faketcp_probe_port "$server")
 
 		if ! hysteria_write_config "$resolve_cfg" "127.0.0.1:443"; then
 			proto_notify_error "$config" "CONFIG_WRITE_FAILED"
@@ -1350,6 +1439,7 @@ proto_hysteria_setup() {
 		set -- -c "$resolve_cfg" resolve-servers --max "$HYSTERIA_MAX_LINKS" --probe
 		[ -n "$dns_server" ] && set -- "$@" --dns-server "$dns_server"
 		[ "$port_hop_enabled" = 1 ] && set -- "$@" --port-hop "$port_hop_range"
+		[ "$transport_mode" != "udp" ] && set -- "$@" --tcp-probe "$eff_ft_port"
 		set -- "$@" --
 
 		set -f
@@ -1384,23 +1474,77 @@ proto_hysteria_setup() {
 			return 1
 		fi
 
+		local mp_off=0
+		case "$multilink" in
+		0 | no | off | false) mp_off=1 ;;
+		esac
+
 		while IFS="$tab_char" read -r disc_addr disc_origin; do
 			[ -n "$disc_addr" ] || continue
 			total_discovered=$((total_discovered + 1))
-			if [ "$multilink" = 0 ] || [ "$multilink" = no ] || [ "$multilink" = off ] || [ "$multilink" = false ]; then
+			if [ "$mp_off" = 1 ]; then
 				[ "$n" -eq 1 ] || continue
 			fi
 			if [ "$n" -gt "$link_limit" ]; then
 				capped=1
 				continue
 			fi
-			if ! hysteria_write_config "$(hysteria_slot_yaml "$config" "$n")" "$disc_addr" "$disc_origin"; then
-				rm -f "$resolve_cfg"
-				proto_notify_error "$config" "CONFIG_WRITE_FAILED"
-				proto_block_restart "$config"
-				return 1
+
+			if [ "$transport_mode" = "udp" ]; then
+				if ! hysteria_write_config "$(hysteria_slot_yaml "$config" "$n")" "$disc_addr" "$disc_origin"; then
+					rm -f "$resolve_cfg"
+					proto_notify_error "$config" "CONFIG_WRITE_FAILED"
+					proto_block_restart "$config"
+					return 1
+				fi
+				n=$((n + 1))
+			elif [ "$transport_mode" = "faketcp" ]; then
+				ft_addr="$disc_addr"
+				ft_strip_hop=0
+				if [ -n "$faketcp_port" ]; then
+					ft_addr=$(hysteria_replace_server_port "$disc_addr" "$faketcp_port")
+					ft_strip_hop=1
+				fi
+				if ! hysteria_write_config "$(hysteria_slot_yaml "$config" "$n")" \
+					"$ft_addr" "$disc_origin" "faketcp" "$ft_strip_hop"; then
+					rm -f "$resolve_cfg"
+					proto_notify_error "$config" "CONFIG_WRITE_FAILED"
+					proto_block_restart "$config"
+					return 1
+				fi
+				n=$((n + 1))
+			else
+				# Dual mode: interleave UDP + Fake-TCP per node (IPv4 and IPv6)
+				# so both transports share the active link ceiling evenly.
+				if ! hysteria_write_config "$(hysteria_slot_yaml "$config" "$n")" \
+					"$disc_addr" "$disc_origin" "udp"; then
+					rm -f "$resolve_cfg"
+					proto_notify_error "$config" "CONFIG_WRITE_FAILED"
+					proto_block_restart "$config"
+					return 1
+				fi
+				n=$((n + 1))
+				if [ "$mp_off" = 0 ]; then
+					if [ "$n" -le "$link_limit" ]; then
+						ft_addr="$disc_addr"
+						ft_strip_hop=0
+						if [ -n "$faketcp_port" ]; then
+							ft_addr=$(hysteria_replace_server_port "$disc_addr" "$faketcp_port")
+							ft_strip_hop=1
+						fi
+						if ! hysteria_write_config "$(hysteria_slot_yaml "$config" "$n")" \
+							"$ft_addr" "$disc_origin" "faketcp" "$ft_strip_hop"; then
+							rm -f "$resolve_cfg"
+							proto_notify_error "$config" "CONFIG_WRITE_FAILED"
+							proto_block_restart "$config"
+							return 1
+						fi
+						n=$((n + 1))
+					else
+						capped=1
+					fi
+				fi
 			fi
-			n=$((n + 1))
 		done <<EOF
 $resolved_out
 EOF
@@ -1461,6 +1605,13 @@ EOF
 						hysteria_env_line HY_DISC_EXPLICIT_SNI "$disc_explicit_sni"
 						hysteria_env_line HY_DISC_ENTRIES "$disc_entries"
 						hysteria_env_line HY_DISC_MAX "$HYSTERIA_MAX_LINKS"
+						if [ "$transport_mode" != "udp" ]; then
+							hysteria_env_line HY_DISC_TRANSPORT "$transport_mode"
+							hysteria_env_line HY_DISC_FAKETCP_PORT "$faketcp_port"
+							hysteria_env_line HY_DISC_TCP_PROBE_PORT "$eff_ft_port"
+							hysteria_env_line HY_DISC_FAKETCP_SNI "$faketcp_sni"
+							hysteria_env_line HY_DISC_FAKETCP_SECRET "$faketcp_secret"
+						fi
 					} >> "$disc_file"
 					disc_now=$(hysteria_uptime 2>/dev/null || echo 0)
 					case "$disc_now" in
@@ -1480,7 +1631,10 @@ EOF
 	else
 		# One YAML per slot. Slot numbers are positions in the pool, not a
 		# ranking: which slot a given pppd dials is decided at dial time.
-		local n=1 srv dial_srv
+		local n=1 srv dial_srv ft_addr ft_strip_hop=0 mp_off=0
+		case "$multilink" in
+		0 | no | off | false) mp_off=1 ;;
+		esac
 		# An IPv6 literal is written [2001:db8::1]:443, and [...] is a glob pattern.
 		set -f
 		for srv in $server $hysteria_extra_servers; do
@@ -1493,12 +1647,54 @@ EOF
 			if [ "$port_hop_enabled" = 1 ]; then
 				dial_srv=$(hysteria_replace_server_port "$srv" "$port_hop_range")
 			fi
-			if ! hysteria_write_config "$(hysteria_slot_yaml "$config" "$n")" "$dial_srv"; then
-				proto_notify_error "$config" "CONFIG_WRITE_FAILED"
-				proto_block_restart "$config"
-				return 1
+			if [ "$transport_mode" = "udp" ]; then
+				if ! hysteria_write_config "$(hysteria_slot_yaml "$config" "$n")" "$dial_srv"; then
+					proto_notify_error "$config" "CONFIG_WRITE_FAILED"
+					proto_block_restart "$config"
+					return 1
+				fi
+				n=$((n + 1))
+			elif [ "$transport_mode" = "faketcp" ]; then
+				ft_addr="$dial_srv"
+				ft_strip_hop=0
+				if [ -n "$faketcp_port" ]; then
+					ft_addr=$(hysteria_replace_server_port "$srv" "$faketcp_port")
+					ft_strip_hop=1
+				fi
+				if ! hysteria_write_config "$(hysteria_slot_yaml "$config" "$n")" \
+					"$ft_addr" "" "faketcp" "$ft_strip_hop"; then
+					proto_notify_error "$config" "CONFIG_WRITE_FAILED"
+					proto_block_restart "$config"
+					return 1
+				fi
+				n=$((n + 1))
+			else
+				if ! hysteria_write_config "$(hysteria_slot_yaml "$config" "$n")" "$dial_srv" "" "udp"; then
+					proto_notify_error "$config" "CONFIG_WRITE_FAILED"
+					proto_block_restart "$config"
+					return 1
+				fi
+				n=$((n + 1))
+				if [ "$mp_off" = 0 ]; then
+					if [ "$n" -le "$link_limit" ]; then
+						ft_addr="$dial_srv"
+						ft_strip_hop=0
+						if [ -n "$faketcp_port" ]; then
+							ft_addr=$(hysteria_replace_server_port "$srv" "$faketcp_port")
+							ft_strip_hop=1
+						fi
+						if ! hysteria_write_config "$(hysteria_slot_yaml "$config" "$n")" \
+							"$ft_addr" "" "faketcp" "$ft_strip_hop"; then
+							proto_notify_error "$config" "CONFIG_WRITE_FAILED"
+							proto_block_restart "$config"
+							return 1
+						fi
+						n=$((n + 1))
+					else
+						capped=1
+					fi
+				fi
 			fi
-			n=$((n + 1))
 		done
 		set +f
 		slot_count=$((n - 1))
@@ -1506,12 +1702,29 @@ EOF
 			logger -t hysteria -p daemon.notice \
 				"$config: capped bundle at $link_limit links (max_links=${max_links:-auto})"
 		fi
+		if [ "$slot_count" -lt 1 ]; then
+			proto_notify_error "$config" "MISSING_SERVER"
+			proto_block_restart "$config"
+			return 1
+		fi
 		case "$multilink" in
 		0 | no | off | false) ;;
 		1 | yes | on | true) ;;
 		*)
 			if [ "$slot_count" -le 1 ]; then
 				use_mp=0
+			elif [ "$use_mp" != 1 ]; then
+				use_mp=1
+				if ! hysteria_have_multilink; then
+					proto_notify_error "$config" "MLPPP_UNSUPPORTED"
+					proto_block_restart "$config"
+					return 1
+				fi
+				if [ -n "$data_streams" ] && [ "$data_streams" -gt 0 ] 2>/dev/null; then
+					proto_notify_error "$config" "MLPPP_DATASTREAMS_CONFLICT"
+					proto_block_restart "$config"
+					return 1
+				fi
 			fi
 			;;
 		esac
@@ -1660,6 +1873,7 @@ EOF
 			echo "mrru $link_mru"
 			echo "set HYSTERIA_GATE=$(hysteria_gate_file "$config")"
 			echo "set HYSTERIA_FLOOR=$(hysteria_floor_file "$config")"
+			echo "set HYSTERIA_ROTOR=$(hysteria_rotor_file "$config")"
 			echo "set HYSTERIA_TUNDNS=$(hysteria_tunnel_dns_file "$config")"
 			echo "set HYSTERIA_BUNDLE_MTU=$bundle_mtu"
 			echo "ip-up-script /lib/netifd/hysteria-ppp-up"

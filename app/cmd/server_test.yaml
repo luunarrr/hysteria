@@ -1,5 +1,10 @@
 listen: :8443
 
+transport:
+  type: dual
+  faketcp:
+    secret: "ZmFrZXRjcC1zZWNyZXQta2V5LTMyLWJ5dGVzLWxvbmc="
+
 realm:
   stunServers:
     - stun1.example.com:3478

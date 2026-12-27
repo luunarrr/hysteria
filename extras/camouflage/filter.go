@@ -178,10 +178,29 @@ func (g filterCIDGenerator) GenerateConnectionID() (quic.ConnectionID, error) {
 	return quic.ConnectionIDFromBytes(raw[:]), nil
 }
 
+// packetInfoConn is implemented by composite transports (such as faketcp.DualPacketConn)
+// that are not a bare *net.UDPConn but still report per-packet arrival metadata and
+// whether an unauthenticated packet may be relayed to the UDP decoy.
+type packetInfoConn interface {
+	ReadFromWithInfo(p, oob []byte) (n, oobn int, addr net.Addr, localDst net.IP, allowDecoyRelay bool, err error)
+}
+
 // ReadFrom implements net.PacketConn. It reads from the underlying connection,
 // applies the verification pipeline, and only returns packets destined for
 // quic-go (accepted packets). Relayed/rejected packets are handled internally.
 func (f *Filter) ReadFrom(p []byte) (int, net.Addr, error) {
+	if pic, ok := f.conn.(packetInfoConn); ok {
+		var oob [128]byte
+		for {
+			n, oobn, addr, localDst, allowRelay, err := pic.ReadFromWithInfo(p, oob[:])
+			if err != nil {
+				return n, addr, err
+			}
+			if f.processPacketFull(p[:n], addr, oob[:oobn], localDst, allowRelay) {
+				return n, addr, nil
+			}
+		}
+	}
 	for {
 		n, addr, err := f.conn.ReadFrom(p)
 		if err != nil {
@@ -209,6 +228,20 @@ func (f *Filter) LocalAddr() net.Addr                { return f.conn.LocalAddr()
 func (f *Filter) SetDeadline(t time.Time) error      { return f.conn.SetDeadline(t) }
 func (f *Filter) SetReadDeadline(t time.Time) error  { return f.conn.SetReadDeadline(t) }
 func (f *Filter) SetWriteDeadline(t time.Time) error { return f.conn.SetWriteDeadline(t) }
+
+func (f *Filter) SetReadBuffer(bytes int) error {
+	if sb, ok := f.conn.(interface{ SetReadBuffer(int) error }); ok {
+		return sb.SetReadBuffer(bytes)
+	}
+	return nil
+}
+
+func (f *Filter) SetWriteBuffer(bytes int) error {
+	if sb, ok := f.conn.(interface{ SetWriteBuffer(int) error }); ok {
+		return sb.SetWriteBuffer(bytes)
+	}
+	return nil
+}
 
 // processPacket runs the full verification pipeline. Returns true if the
 // packet should be delivered to quic-go, false if it was relayed/dropped.
@@ -311,12 +344,16 @@ func (f *Filter) SetWriteDeadline(t time.Time) error { return f.conn.SetWriteDea
 // this host's addresses the packet was sent to, which both the decoy reply path
 // and the server_id check need -- see expectedServerIPs and replySourceOOB.
 func (f *Filter) processPacket(data []byte, src net.Addr, oob []byte) bool {
+	return f.processPacketFull(data, src, oob, nil, true)
+}
+
+func (f *Filter) processPacketFull(data []byte, src net.Addr, oob []byte, localDst net.IP, allowRelay bool) bool {
 	srcKey := src.String()
 	srcIP := sourceIP(src)
 
 	// Step 0: rate limit check
 	if f.config.RateLimiter != nil && f.config.RateLimiter.IsRateLimited(srcIP) {
-		f.relay(data, src, oob, "rate limited, not re-checked")
+		f.relay(data, src, oob, "rate limited, not re-checked", allowRelay)
 		return false
 	}
 
@@ -324,13 +361,13 @@ func (f *Filter) processPacket(data []byte, src net.Addr, oob []byte) bool {
 	dcid, isInitial, err := ParseDCID(data)
 	if err != nil {
 		f.recordFailure(srcIP)
-		f.relay(data, src, oob, "unparseable QUIC header")
+		f.relay(data, src, oob, "unparseable QUIC header", allowRelay)
 		return false
 	}
 
 	if dcid != nil && longHeaderVersion(data) != quicVersion1 {
 		f.recordFailure(srcIP)
-		f.relay(data, src, oob, "long header of a QUIC version other than 1")
+		f.relay(data, src, oob, "long header of a QUIC version other than 1", allowRelay)
 		return false
 	}
 
@@ -355,7 +392,7 @@ func (f *Filter) processPacket(data []byte, src net.Addr, oob []byte) bool {
 				return true
 			}
 			f.recordFailure(srcIP)
-			f.relay(data, src, oob, "short header from an unauthenticated source")
+			f.relay(data, src, oob, "short header from an unauthenticated source", allowRelay)
 			return false
 		}
 		// Long header but not Initial (Handshake, 0-RTT).
@@ -375,7 +412,7 @@ func (f *Filter) processPacket(data []byte, src net.Addr, oob []byte) bool {
 		if hasSrc {
 			return true
 		}
-		f.relay(data, src, oob, "non-Initial long header from an unauthenticated source")
+		f.relay(data, src, oob, "non-Initial long header from an unauthenticated source", allowRelay)
 		return false
 	}
 
@@ -387,11 +424,11 @@ func (f *Filter) processPacket(data []byte, src net.Addr, oob []byte) bool {
 			return true
 		}
 	}
-	result := VerifyDCIDAny(f.config.Secrets, f.expectedServerIPs(oob), dcid, f.config.TimeBucketSize)
+	result := VerifyDCIDAny(f.config.Secrets, f.expectedServerIPsWithDst(oob, localDst), dcid, f.config.TimeBucketSize)
 
 	if !result.Matched() {
 		f.recordFailure(srcIP)
-		f.relay(data, src, oob, "no configured secret matches the token")
+		f.relay(data, src, oob, "no configured secret matches the token", allowRelay)
 		return false
 	}
 
@@ -406,7 +443,7 @@ func (f *Filter) processPacket(data []byte, src net.Addr, oob []byte) bool {
 			f.config.AlertFunc(src, "valid credential, but the token was minted against an address this server neither holds nor has configured -- name that address in serverAddr if a NAT or load balancer sits in front (otherwise: cross-server replay)", result.Label)
 		}
 		f.recordFailure(srcIP)
-		f.relay(data, src, oob, "token minted against a different address")
+		f.relay(data, src, oob, "token minted against a different address", allowRelay)
 		return false
 	}
 
@@ -419,7 +456,7 @@ func (f *Filter) processPacket(data []byte, src net.Addr, oob []byte) bool {
 			f.config.AlertFunc(src, "DCID replay from different source", result.Label)
 		}
 		f.recordFailure(srcIP)
-		f.relay(data, src, oob, "token already used by a different source")
+		f.relay(data, src, oob, "token already used by a different source", allowRelay)
 		return false
 	}
 
@@ -452,23 +489,31 @@ func (f *Filter) processPacket(data []byte, src net.Addr, oob []byte) bool {
 // to hand us would switch on a rejection the operator never asked for, and its
 // failure mode is silence.
 func (f *Filter) expectedServerIPs(oob []byte) []net.IP {
+	return f.expectedServerIPsWithDst(oob, nil)
+}
+
+func (f *Filter) expectedServerIPsWithDst(oob []byte, localDst net.IP) []net.IP {
 	if len(f.config.ServerIPs) == 0 {
 		return nil
 	}
-	ip, _, _, ok := localDstFromOOB(oob)
-	if !ok {
-		return f.config.ServerIPs
+	ip := localDst
+	if len(ip) == 0 {
+		var ok bool
+		ip, _, _, ok = localDstFromOOB(oob)
+		if !ok {
+			return f.config.ServerIPs
+		}
 	}
 	// Full slice expression: append must copy rather than write into an array
 	// shared with every other packet being processed.
 	return append(f.config.ServerIPs[:len(f.config.ServerIPs):len(f.config.ServerIPs)], ip)
 }
 
-func (f *Filter) relay(data []byte, src net.Addr, oob []byte, reason string) {
+func (f *Filter) relay(data []byte, src net.Addr, oob []byte, reason string, allowDecoyRelay bool) {
 	if f.config.RelayFunc != nil {
 		f.config.RelayFunc(src, reason)
 	}
-	if f.config.UDPRelay != nil {
+	if allowDecoyRelay && f.config.UDPRelay != nil {
 		f.config.UDPRelay.RelayPacket(data, src, oob)
 	}
 }

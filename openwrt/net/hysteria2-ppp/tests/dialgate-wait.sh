@@ -726,6 +726,19 @@ seed_uplink "$UPL" full ok
 run_wait
 chk "4d. a wait that never waited asks for nothing" "$(recheck_log)" ""
 
+reset
+seed_uplink "$UPL" chinamainland timeout
+run_wait
+chk "4e. chinamainland is allowed to dial without waiting" \
+	"$([ -n "$(recheck_log)" ] || [ -n "$(cat "$OUT/notified" 2>/dev/null)" ] && echo waited || echo dialled)" "dialled"
+
+reset
+seed_uplink "$UPL" limited timeout
+FULL_AT=2
+run_wait
+chk "4f. limited (domestic unreachable) holds the dial gate" \
+	"$([ -n "$(recheck_log)" ] || [ -n "$(cat "$OUT/notified" 2>/dev/null)" ] && echo waited || echo dialled)" "waited"
+
 # --- 5. the sweeper, looked after from the handler ----------------------------
 #
 # A sweeper that was killed is otherwise replaced only by the next connectivity

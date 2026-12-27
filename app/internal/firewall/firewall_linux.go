@@ -56,40 +56,55 @@ func (c *closerFuncs) Close() error {
 }
 
 func SetupUDPPortRedirect(listenAddr *net.UDPAddr, ports eUtils.PortUnion) (*closerFuncs, error) {
-	cleanup, err := setupUDPPortRedirectWithRunner(osCommandRunner{}, listenAddr, ports)
-	if err != nil {
-		return nil, err
-	}
-	return cleanup, nil
+	return setupPortRedirectWithRunner(osCommandRunner{}, "udp", listenAddr, ports)
+}
+
+func SetupTCPPortRedirect(listenAddr *net.UDPAddr, ports eUtils.PortUnion) (*closerFuncs, error) {
+	return setupPortRedirectWithRunner(osCommandRunner{}, "tcp", listenAddr, ports)
 }
 
 func setupUDPPortRedirectWithRunner(r commandRunner, listenAddr *net.UDPAddr, ports eUtils.PortUnion) (*closerFuncs, error) {
+	return setupPortRedirectWithRunner(r, "udp", listenAddr, ports)
+}
+
+func setupTCPPortRedirectWithRunner(r commandRunner, listenAddr *net.UDPAddr, ports eUtils.PortUnion) (*closerFuncs, error) {
+	return setupPortRedirectWithRunner(r, "tcp", listenAddr, ports)
+}
+
+func setupPortRedirectWithRunner(r commandRunner, proto string, listenAddr *net.UDPAddr, ports eUtils.PortUnion) (*closerFuncs, error) {
 	redirects := redirectPortUnion(ports)
 	if len(redirects) == 0 {
 		return nil, nil
 	}
 	switch strings.ToLower(os.Getenv(firewallBackendEnv)) {
 	case "nftables", "nft":
-		return setupNFTablesRedirect(r, listenAddr, ports, redirects)
+		return setupNFTablesRedirect(r, proto, listenAddr, ports, redirects)
 	case "iptables", "ipt":
-		return setupIPTablesRedirect(r, listenAddr, ports, redirects)
+		return setupIPTablesRedirect(r, proto, listenAddr, ports, redirects)
 	default:
 		// Auto-detect: prefer nftables, fall back to iptables.
 		if _, err := r.LookPath("nft"); err == nil {
-			return setupNFTablesRedirect(r, listenAddr, ports, redirects)
+			return setupNFTablesRedirect(r, proto, listenAddr, ports, redirects)
 		}
-		return setupIPTablesRedirect(r, listenAddr, ports, redirects)
+		return setupIPTablesRedirect(r, proto, listenAddr, ports, redirects)
 	}
 }
 
-func setupNFTablesRedirect(r commandRunner, listenAddr *net.UDPAddr, ports, redirects eUtils.PortUnion) (*closerFuncs, error) {
+func protoHashTag(proto string) string {
+	if proto == "udp" {
+		return ""
+	}
+	return proto + "|"
+}
+
+func setupNFTablesRedirect(r commandRunner, proto string, listenAddr *net.UDPAddr, ports, redirects eUtils.PortUnion) (*closerFuncs, error) {
 	families := nftFamiliesForAddr(listenAddr)
 	cleanup := &closerFuncs{}
 	nft := func(args ...string) error {
 		return r.Run("nft", args...)
 	}
 	for _, family := range families {
-		hash := shortHash("nft|" + family + "|" + hashInput(listenAddr, ports))
+		hash := shortHash("nft|" + protoHashTag(proto) + family + "|" + hashInput(listenAddr, ports))
 		tableName := "hysteria_" + hash
 		if err := nft("add", "table", family, tableName); err != nil {
 			_ = cleanup.Close()
@@ -112,10 +127,10 @@ func setupNFTablesRedirect(r commandRunner, listenAddr *net.UDPAddr, ports, redi
 					args = append(args, match...)
 				}
 				if family == "ip6" && listenAddr.IP != nil && !listenAddr.IP.IsUnspecified() {
-					args = append(args, "udp", "dport", nftPortExpr(portRange), "dnat", "to",
+					args = append(args, proto, "dport", nftPortExpr(portRange), "dnat", "to",
 						fmt.Sprintf("[%s]:%d", listenAddr.IP.String(), ports[0].Start))
 				} else {
-					args = append(args, "udp", "dport", nftPortExpr(portRange), "redirect", "to",
+					args = append(args, proto, "dport", nftPortExpr(portRange), "redirect", "to",
 						fmt.Sprintf(":%d", ports[0].Start))
 				}
 				if err := nft(args...); err != nil {
@@ -128,7 +143,7 @@ func setupNFTablesRedirect(r commandRunner, listenAddr *net.UDPAddr, ports, redi
 	return cleanup, nil
 }
 
-func setupIPTablesRedirect(r commandRunner, listenAddr *net.UDPAddr, ports, redirects eUtils.PortUnion) (*closerFuncs, error) {
+func setupIPTablesRedirect(r commandRunner, proto string, listenAddr *net.UDPAddr, ports, redirects eUtils.PortUnion) (*closerFuncs, error) {
 	bins, err := iptablesBinariesForAddr(r, listenAddr)
 	if err != nil {
 		return nil, err
@@ -138,7 +153,7 @@ func setupIPTablesRedirect(r commandRunner, listenAddr *net.UDPAddr, ports, redi
 		ipt := func(args ...string) error {
 			return r.Run(bin, append([]string{"-w"}, args...)...)
 		}
-		hash := shortHash(bin + "|" + hashInput(listenAddr, ports))
+		hash := shortHash(bin + "|" + protoHashTag(proto) + hashInput(listenAddr, ports))
 		chainName := "HYSTERIA-PR-" + hash
 		if err := ipt("-t", "nat", "-N", chainName); err != nil {
 			_ = cleanup.Close()
@@ -151,12 +166,12 @@ func setupIPTablesRedirect(r commandRunner, listenAddr *net.UDPAddr, ports, redi
 		var targetArgs []string
 		if bin == "ip6tables" && listenAddr.IP != nil && !listenAddr.IP.IsUnspecified() {
 			targetArgs = []string{
-				"-t", "nat", "-A", chainName, "-p", "udp", "-j", "DNAT",
+				"-t", "nat", "-A", chainName, "-p", proto, "-j", "DNAT",
 				"--to-destination", fmt.Sprintf("[%s]:%d", listenAddr.IP.String(), ports[0].Start),
 			}
 		} else {
 			targetArgs = []string{
-				"-t", "nat", "-A", chainName, "-p", "udp", "-j", "REDIRECT",
+				"-t", "nat", "-A", chainName, "-p", proto, "-j", "REDIRECT",
 				"--to-ports", fmt.Sprintf("%d", ports[0].Start),
 			}
 		}
@@ -170,7 +185,7 @@ func setupIPTablesRedirect(r commandRunner, listenAddr *net.UDPAddr, ports, redi
 				if match := iptablesDestinationMatch(listenAddr); match != nil {
 					args = append(args, match...)
 				}
-				args = append(args, "-p", "udp", "--dport", iptablesPortExpr(portRange), "-j", chainName)
+				args = append(args, "-p", proto, "--dport", iptablesPortExpr(portRange), "-j", chainName)
 				if err := ipt(args...); err != nil {
 					_ = cleanup.Close()
 					return nil, err

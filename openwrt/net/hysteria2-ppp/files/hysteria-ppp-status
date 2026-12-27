@@ -420,7 +420,12 @@ for name in $names; do
 		slot=$(number "$link" slot)
 		server=$(field "$link" server)
 		origin=$(field "$link" origin)
+		transport=$(field "$link" transport)
 		[ -n "$origin" ] && server="$server ($origin)"
+		case "$transport" in
+		faketcp) server="[tcp] $server" ;;
+		udp)     server="[udp] $server" ;;
+		esac
 		role=$(field "$link" role)
 		state=$(field "$link" state)
 		since=$(number "$link" for)

@@ -769,8 +769,23 @@ hysteria_backoff_record() {
 
 hysteria_floor_clear() {
 	[ -n "$1" ] || return 0
-	rm -f "$(hysteria_floor_file "$1")"
+	rm -f "$(hysteria_floor_file "$1")" "$(hysteria_rotor_file "$1")"
 	return 0
+}
+
+# hysteria_slot_key identifies a slot's (transport, server) pair for the holder
+# refusal cycle so UDP and Fake-TCP slots on the same server address are tracked
+# independently while legacy single-transport slots keep their bare server key.
+hysteria_slot_key() {
+	local srv tr
+	srv=$(hysteria_server_of "$1" "$2")
+	[ -n "$srv" ] || return 0
+	tr=$(hysteria_transport_of "$1" "$2")
+	if [ -n "$tr" ]; then
+		printf '%s:%s\n' "$tr" "$srv"
+	else
+		printf '%s\n' "$srv"
+	fi
 }
 
 # _hysteria_floor_score extracts the received probe frame count from a
@@ -943,7 +958,7 @@ hysteria_floor_harvest() {
 		;;
 	esac
 
-	srv=$(hysteria_server_of "$config" "$holder_slot")
+	srv=$(hysteria_slot_key "$config" "$holder_slot")
 	if [ -z "$srv" ]; then
 		metafile=$(hysteria_meta_file "$config")
 		if [ -r "$metafile" ]; then
@@ -987,7 +1002,7 @@ hysteria_floor_pick() {
 	tab=$(printf '\t')
 
 	while [ "$n" -le "$count" ]; do
-		srv=$(hysteria_server_of "$config" "$n")
+		srv=$(hysteria_slot_key "$config" "$n")
 		[ -n "$srv" ] || srv="config:${config_file:-1}"
 		srv=$(printf '%s' "$srv" | tr '\t\r\n' '   ')
 
@@ -1056,19 +1071,21 @@ hysteria_claim_slot() {
 
 	rotor=$(hysteria_rotor_file "$config")
 	start=0
-	[ -r "$rotor" ] && read -r start < "$rotor" 2>/dev/null
-	case "$start" in "" | *[!0-9]*) start=0 ;; esac
+	if [ ! -f "$(hysteria_gate_file "$config")" ]; then
+		[ -r "$rotor" ] && read -r start < "$rotor" 2>/dev/null
+		case "$start" in "" | *[!0-9]*) start=0 ;; esac
+	fi
 
 	# Pass 0: during initial holder bring-up (before a bundle gate exists),
-	# prefer a candidate server not yet tried in the current refusal cycle, even
-	# if DNS discovery probing shuffled slot order across restarts.
+	# scan strictly from the top (slot 1) one by one and pick the first
+	# candidate (transport + server) not yet tried in the current refusal cycle.
 	if [ ! -f "$(hysteria_gate_file "$config")" ] && [ -r "$(hysteria_floor_file "$config")" ]; then
 		while [ "$i" -lt "$count" ]; do
-			n=$(((start + i) % count + 1))
+			n=$((i + 1))
 			i=$((i + 1))
 			_hysteria_slot_live "$dir" "$n" && continue
 			hysteria_backoff_active "$config" "$n" && continue
-			srv=$(hysteria_server_of "$config" "$n")
+			srv=$(hysteria_slot_key "$config" "$n")
 			if [ -n "$srv" ] && hysteria_floor_seen "$config" "$srv"; then
 				continue
 			fi
@@ -1552,6 +1569,48 @@ hysteria_origin_of() {
 	sed -n "s/^# origin: //p" "$(hysteria_slot_yaml "$1" "$2")" 2>/dev/null
 }
 
+# hysteria_transport_of echoes the slot's transport ("udp", "faketcp", or empty
+# for legacy single-transport slots).
+hysteria_transport_of() {
+	sed -n "s/^# transport: //p" "$(hysteria_slot_yaml "$1" "$2")" 2>/dev/null
+}
+
+# hysteria_addr_host strips a trailing :port or :port-range and IPv6 brackets
+# from a dial address, returning the bare IP or hostname.
+hysteria_addr_host() {
+	local srv="$1" host
+	case "$srv" in
+	\[*\]:*)
+		host="${srv#\[}"
+		host="${host%%\]*}"
+		;;
+	\[*\])
+		host="${srv#\[}"
+		host="${host%\]}"
+		;;
+	*:*:*)
+		host="$srv"
+		;;
+	*:*)
+		host="${srv%:*}"
+		;;
+	*)
+		host="$srv"
+		;;
+	esac
+	printf '%s\n' "$host"
+}
+
+# hysteria_with_port formats a bare host/IP and port (or port range) into a
+# Hysteria server address, bracketing IPv6 literals automatically.
+hysteria_with_port() {
+	local host="$1" port="$2"
+	case "$host" in
+	*:*) printf '[%s]:%s\n' "$host" "$port" ;;
+	*) printf '%s:%s\n' "$host" "$port" ;;
+	esac
+}
+
 # ---------------------------------------------------------------------------
 # DNS service discovery cache, in-tunnel refresh, and rolling rotation
 
@@ -1650,18 +1709,27 @@ hysteria_resolved_cache_read() {
 
 # hysteria_slot_yaml_from_template atomically writes a slot YAML from the
 # interface's template YAML, substituting server, default TLS SNI (when no
-# explicit SNI is configured), and the # origin comment.
+# explicit SNI is configured), transport (udp or faketcp, with optional
+# Fake-SNI/secret and hop stripping when faketcp_port pins a single port), and
+# the # origin / # transport comments.
 hysteria_slot_yaml_from_template() {
 	local tpl="$1" dst="$2" addr="$3" origin="$4" explicit_sni="$5"
-	local tmp q_addr q_origin has_tls=0 first=1 line
+	local transport="${6:-}" ft_sni="${7:-}" ft_secret="${8:-}" strip_hop="${9:-0}"
+	local tmp q_addr q_origin q_ft_sni="" q_ft_secret=""
+	local has_tls=0 has_transport=0 first=1 line in_transport=0 in_udp=0
 
 	[ -r "$tpl" ] && [ -n "$dst" ] && [ -n "$addr" ] || return 1
 	q_addr=$(printf "'%s'" "$(printf '%s' "$addr" | sed "s/'/''/g")")
 	q_origin=""
 	[ -n "$origin" ] && q_origin=$(printf "'%s'" "$(printf '%s' "$origin" | sed "s/'/''/g")")
+	[ -n "$ft_sni" ] && q_ft_sni=$(printf "'%s'" "$(printf '%s' "$ft_sni" | sed "s/'/''/g")")
+	[ -n "$ft_secret" ] && q_ft_secret=$(printf "'%s'" "$(printf '%s' "$ft_secret" | sed "s/'/''/g")")
 
 	if grep -q '^tls:$' "$tpl" 2>/dev/null; then
 		has_tls=1
+	fi
+	if grep -q '^transport:$' "$tpl" 2>/dev/null; then
+		has_transport=1
 	fi
 
 	tmp="$dst.$$"
@@ -1678,16 +1746,86 @@ hysteria_slot_yaml_from_template() {
 				fi
 				continue
 			fi
+			if [ "$transport" = "faketcp" ]; then
+				if [ "$line" = "transport:" ]; then
+					in_transport=1
+					in_udp=0
+					printf 'transport:\n'
+					printf '  type: faketcp\n'
+					continue
+				fi
+				if [ "$in_transport" = 1 ]; then
+					case "$line" in
+					" "* | "	"*)
+						case "$line" in
+						"  type:"*) continue ;;
+						"  udp:"*)
+							if [ "$strip_hop" = 1 ]; then
+								in_udp=1
+								continue
+							fi
+							in_udp=0
+							printf '%s\n' "$line"
+							continue
+							;;
+						"  faketcp:"*)
+							in_udp=1
+							continue
+							;;
+						"    "*)
+							[ "$in_udp" = 1 ] && continue
+							printf '%s\n' "$line"
+							continue
+							;;
+						*)
+							in_udp=0
+							printf '%s\n' "$line"
+							continue
+							;;
+						esac
+						;;
+					*)
+						in_transport=0
+						in_udp=0
+						if [ -n "$q_ft_sni" ] || [ -n "$q_ft_secret" ]; then
+							printf '  faketcp:\n'
+							[ -n "$q_ft_sni" ] && printf '    sni: %s\n' "$q_ft_sni"
+							[ -n "$q_ft_secret" ] && printf '    secret: %s\n' "$q_ft_secret"
+						fi
+						;;
+					esac
+				fi
+			fi
 			case "$line" in
-			"# origin: "*) continue ;;
+			"# origin: "* | "# transport: "*) continue ;;
 			esac
 			printf '%s\n' "$line"
 			if [ "$line" = "tls:" ] && [ "$explicit_sni" != 1 ] && [ -n "$origin" ]; then
 				printf '  sni: %s\n' "$q_origin"
 			fi
 		done < "$tpl"
+		if [ "$transport" = "faketcp" ]; then
+			if [ "$in_transport" = 1 ]; then
+				if [ -n "$q_ft_sni" ] || [ -n "$q_ft_secret" ]; then
+					printf '  faketcp:\n'
+					[ -n "$q_ft_sni" ] && printf '    sni: %s\n' "$q_ft_sni"
+					[ -n "$q_ft_secret" ] && printf '    secret: %s\n' "$q_ft_secret"
+				fi
+			elif [ "$has_transport" = 0 ]; then
+				printf 'transport:\n'
+				printf '  type: faketcp\n'
+				if [ -n "$q_ft_sni" ] || [ -n "$q_ft_secret" ]; then
+					printf '  faketcp:\n'
+					[ -n "$q_ft_sni" ] && printf '    sni: %s\n' "$q_ft_sni"
+					[ -n "$q_ft_secret" ] && printf '    secret: %s\n' "$q_ft_secret"
+				fi
+			fi
+		fi
 		if [ -n "$origin" ]; then
 			printf '# origin: %s\n' "$origin"
+		fi
+		if [ -n "$transport" ]; then
+			printf '# transport: %s\n' "$transport"
 		fi
 	) > "$tmp" 2>/dev/null || {
 		rm -f "$tmp"
@@ -1756,6 +1894,11 @@ _hysteria_disc_load_spec() {
 	HY_DISC_EXPLICIT_SNI=0
 	HY_DISC_ENTRIES=""
 	HY_DISC_MAX="$HYSTERIA_MAX_LINKS"
+	HY_DISC_TRANSPORT=""
+	HY_DISC_FAKETCP_PORT=""
+	HY_DISC_TCP_PROBE_PORT=""
+	HY_DISC_FAKETCP_SNI=""
+	HY_DISC_FAKETCP_SECRET=""
 	# shellcheck disable=SC1090  # written by proto_hysteria_setup with mode 600
 	. "$dfile" || return 1
 	[ -n "$HY_DISC_ENTRIES" ]
@@ -1790,8 +1933,18 @@ _hysteria_disc_run_resolve() {
 	[ -n "$HY_DISC_DNS_SERVER" ] && set -- "$@" --dns-server "$HY_DISC_DNS_SERVER"
 	[ -n "$HY_DISC_PORT_HOP" ] && set -- "$@" --port-hop "$HY_DISC_PORT_HOP"
 	case "$probe_mode" in
-	probe)  set -- "$@" --probe ;;
-	strict) set -- "$@" --probe --require-reachable ;;
+	probe)
+		set -- "$@" --probe
+		if [ "$HY_DISC_TRANSPORT" = "dual" ] || [ "$HY_DISC_TRANSPORT" = "faketcp" ]; then
+			set -- "$@" --tcp-probe "${HY_DISC_TCP_PROBE_PORT:-${HY_DISC_FAKETCP_PORT:-443}}"
+		fi
+		;;
+	strict)
+		set -- "$@" --probe --require-reachable
+		if [ "$HY_DISC_TRANSPORT" = "dual" ] || [ "$HY_DISC_TRANSPORT" = "faketcp" ]; then
+			set -- "$@" --tcp-probe "${HY_DISC_TCP_PROBE_PORT:-${HY_DISC_FAKETCP_PORT:-443}}"
+		fi
+		;;
 	esac
 	set -- "$@" --
 
@@ -1861,12 +2014,29 @@ _hysteria_disc_probe_cache_write() {
 	return 0
 }
 
+_hysteria_disc_slot_endpoint() {
+	local config="$1" slot="$2" tr srv
+	tr=$(hysteria_transport_of "$config" "$slot")
+	srv=$(hysteria_server_of "$config" "$slot")
+	if [ -n "$tr" ]; then
+		[ -n "$srv" ] && hysteria_addr_host "$srv"
+		return 0
+	fi
+	[ -n "$srv" ] && printf '%s\n' "$srv"
+}
+
 _hysteria_disc_in_list() {
-	local want="$1" list="$2"
-	local tab addr origin
+	local want="$1" list="$2" transport="${3:-}"
+	local tab addr origin host
 	tab=$(printf '\t')
 	while IFS="$tab" read -r addr origin; do
-		[ "$addr" = "$want" ] && return 0
+		[ -n "$addr" ] || continue
+		if [ -n "$transport" ]; then
+			host=$(hysteria_addr_host "$addr")
+			[ "$host" = "$want" ] && return 0
+		else
+			[ "$addr" = "$want" ] && return 0
+		fi
 	done <<EOF
 $list
 EOF
@@ -1874,18 +2044,27 @@ EOF
 }
 
 _hysteria_disc_slot_assigned_addrs() {
-	local config="$1" count="$2" exclude="$3"
-	local n=1 srv rotfile raddr rorigin tab
+	local config="$1" count="$2" exclude="$3" transport="${4:-}"
+	local n=1 tr srv rotfile raddr rorigin tab
 	tab=$(printf '\t')
 
 	while [ "$n" -le "$count" ]; do
 		if [ "$n" != "$exclude" ]; then
-			srv=$(hysteria_server_of "$config" "$n")
-			[ -n "$srv" ] && printf '%s\n' "$srv"
-			rotfile=$(hysteria_slot_rotate "$config" "$n")
-			if [ -r "$rotfile" ]; then
-				IFS="$tab" read -r raddr rorigin 2>/dev/null < "$rotfile"
-				[ -n "$raddr" ] && printf '%s\n' "$raddr"
+			tr=$(hysteria_transport_of "$config" "$n")
+			if [ -z "$transport" ] || [ "$tr" = "$transport" ]; then
+				srv=$(_hysteria_disc_slot_endpoint "$config" "$n")
+				[ -n "$srv" ] && printf '%s\n' "$srv"
+				rotfile=$(hysteria_slot_rotate "$config" "$n")
+				if [ -r "$rotfile" ]; then
+					IFS="$tab" read -r raddr rorigin 2>/dev/null < "$rotfile"
+					if [ -n "$raddr" ]; then
+						if [ -n "$transport" ]; then
+							hysteria_addr_host "$raddr"
+						else
+							printf '%s\n' "$raddr"
+						fi
+					fi
+				fi
 			fi
 		fi
 		n=$((n + 1))
@@ -1893,19 +2072,24 @@ _hysteria_disc_slot_assigned_addrs() {
 }
 
 _hysteria_disc_pick_unassigned() {
-	local config="$1" count="$2" exclude="$3" list="$4"
-	local assigned tab addr origin used dup
+	local config="$1" count="$2" exclude="$3" list="$4" transport="${5:-}"
+	local assigned tab addr origin used dup cmp
 
 	HY_DISC_PICK_ADDR=""
 	HY_DISC_PICK_ORIGIN=""
-	assigned=$(_hysteria_disc_slot_assigned_addrs "$config" "$count" "$exclude")
+	assigned=$(_hysteria_disc_slot_assigned_addrs "$config" "$count" "$exclude" "$transport")
 	tab=$(printf '\t')
 
 	while IFS="$tab" read -r addr origin; do
 		[ -n "$addr" ] || continue
+		if [ -n "$transport" ]; then
+			cmp=$(hysteria_addr_host "$addr")
+		else
+			cmp="$addr"
+		fi
 		dup=0
 		while IFS= read -r used; do
-			if [ "$used" = "$addr" ]; then
+			if [ "$used" = "$cmp" ]; then
 				dup=1
 				break
 			fi
@@ -1921,6 +2105,28 @@ EOF_USED
 $list
 EOF_LIST
 	return 1
+}
+
+_hysteria_disc_write_slot() {
+	local config="$1" slot="$2" tpl="$3" addr="$4" origin="$5"
+	local tr host dial_addr strip_hop=0
+
+	tr=$(hysteria_transport_of "$config" "$slot")
+	if [ "$tr" = "faketcp" ]; then
+		if [ -n "$HY_DISC_FAKETCP_PORT" ]; then
+			host=$(hysteria_addr_host "$addr")
+			dial_addr=$(hysteria_with_port "$host" "$HY_DISC_FAKETCP_PORT")
+			strip_hop=1
+		else
+			dial_addr="$addr"
+		fi
+		hysteria_slot_yaml_from_template "$tpl" "$(hysteria_slot_yaml "$config" "$slot")" \
+			"$dial_addr" "$origin" "$HY_DISC_EXPLICIT_SNI" "faketcp" \
+			"$HY_DISC_FAKETCP_SNI" "$HY_DISC_FAKETCP_SECRET" "$strip_hop"
+		return $?
+	fi
+	hysteria_slot_yaml_from_template "$tpl" "$(hysteria_slot_yaml "$config" "$slot")" \
+		"$addr" "$origin" "$HY_DISC_EXPLICIT_SNI" "$tr"
 }
 
 # _hysteria_disc_slot_is_up checks whether slot $2 of interface $1 has a live
@@ -2002,9 +2208,8 @@ hysteria_disc_apply_rotate() {
 	IFS="$tab" read -r addr origin 2>/dev/null < "$rotfile"
 	[ -n "$addr" ] || return 1
 
-	old_srv=$(hysteria_server_of "$config" "$slot")
-	hysteria_slot_yaml_from_template "$tpl" "$(hysteria_slot_yaml "$config" "$slot")" \
-		"$addr" "$origin" "$HY_DISC_EXPLICIT_SNI" || return 1
+	old_srv=$(_hysteria_disc_slot_endpoint "$config" "$slot")
+	_hysteria_disc_write_slot "$config" "$slot" "$tpl" "$addr" "$origin" || return 1
 	hysteria_disc_log notice \
 		"$config: rotated slot $slot ($old_srv -> $addr) via in-tunnel DNS discovery"
 	return 0
@@ -2018,7 +2223,7 @@ hysteria_disc_apply_rotate() {
 # evicting any server).
 hysteria_disc_refresh_dead_slot() {
 	local config="$1" slot="$2" count="$3" ifname="$4"
-	local tpl cur_srv now list="" probed=""
+	local tpl cur_srv slot_tr now list="" probed=""
 
 	[ -r "$(hysteria_discovery_file "$config")" ] || return 1
 	tpl=$(hysteria_template_yaml "$config")
@@ -2030,7 +2235,8 @@ hysteria_disc_refresh_dead_slot() {
 		return 1
 	fi
 
-	cur_srv=$(hysteria_server_of "$config" "$slot")
+	slot_tr=$(hysteria_transport_of "$config" "$slot")
+	cur_srv=$(_hysteria_disc_slot_endpoint "$config" "$slot")
 	now=$(hysteria_uptime) || now=0
 
 	if list=$(_hysteria_disc_probe_cache_read "$config" 0 "$now"); then
@@ -2041,11 +2247,11 @@ hysteria_disc_refresh_dead_slot() {
 			return 1
 		fi
 		[ -n "$HY_DISC_KEY" ] && hysteria_resolved_cache_write "$config" "$HY_DISC_KEY" "$list"
-		if [ -n "$cur_srv" ] && _hysteria_disc_in_list "$cur_srv" "$list"; then
+		if [ -n "$cur_srv" ] && _hysteria_disc_in_list "$cur_srv" "$list" "$slot_tr"; then
 			hysteria_disc_lock_release "$config"
 			return 1
 		fi
-		if _hysteria_disc_pick_unassigned "$config" "$count" "$slot" "$list"; then
+		if _hysteria_disc_pick_unassigned "$config" "$count" "$slot" "$list" "$slot_tr"; then
 			if probed=$(_hysteria_disc_run_resolve "$config" "$ifname" probe); then
 				list="$probed"
 				_hysteria_disc_probe_cache_write "$config" probe "$now" "$list"
@@ -2053,18 +2259,17 @@ hysteria_disc_refresh_dead_slot() {
 		fi
 	fi
 
-	if [ -n "$cur_srv" ] && _hysteria_disc_in_list "$cur_srv" "$list"; then
+	if [ -n "$cur_srv" ] && _hysteria_disc_in_list "$cur_srv" "$list" "$slot_tr"; then
 		hysteria_disc_lock_release "$config"
 		return 1
 	fi
 
-	if ! _hysteria_disc_pick_unassigned "$config" "$count" "$slot" "$list"; then
+	if ! _hysteria_disc_pick_unassigned "$config" "$count" "$slot" "$list" "$slot_tr"; then
 		hysteria_disc_lock_release "$config"
 		return 1
 	fi
 
-	if ! hysteria_slot_yaml_from_template "$tpl" "$(hysteria_slot_yaml "$config" "$slot")" \
-		"$HY_DISC_PICK_ADDR" "$HY_DISC_PICK_ORIGIN" "$HY_DISC_EXPLICIT_SNI"; then
+	if ! _hysteria_disc_write_slot "$config" "$slot" "$tpl" "$HY_DISC_PICK_ADDR" "$HY_DISC_PICK_ORIGIN"; then
 		hysteria_disc_lock_release "$config"
 		return 1
 	fi
@@ -2081,14 +2286,14 @@ hysteria_disc_refresh_dead_slot() {
 # hysteria_disc_maybe_rotate performs the shared periodic in-tunnel DNS check
 # (zero WAN packets when nothing changed) and proactively rotates at most ONE
 # stale live slot at a time while >= 2 links are up and carrying, only after a
-# replacement IP passes a strict QUIC reachability probe. On any DNS failure it
+# replacement IP passes a strict reachability probe. On any DNS failure it
 # does nothing and never evicts live links.
 hysteria_disc_maybe_rotate() {
 	local config="$1" count="$2" ifname="$3"
 	local cfile due="" now jitter tpl list="" probed=""
 	local rfile rslot="" rat="" n=1 live_up=0 stale_count=0
 	local stale_member="" stale_holder="" stale_holder_pid=""
-	local srv target="" old_srv rotfile tmp
+	local srv tr target="" target_tr="" old_srv rotfile tmp
 
 	[ -r "$(hysteria_discovery_file "$config")" ] || return 0
 	tpl=$(hysteria_template_yaml "$config")
@@ -2149,7 +2354,7 @@ hysteria_disc_maybe_rotate() {
 		"" | *[!0-9]*) rm -f "$rfile" ;;
 		*)
 			if [ -n "$rslot" ] && _hysteria_disc_slot_is_up "$config" "$rslot" &&
-				_hysteria_disc_in_list "$(hysteria_server_of "$config" "$rslot")" "$list"; then
+				_hysteria_disc_in_list "$(_hysteria_disc_slot_endpoint "$config" "$rslot")" "$list" "$(hysteria_transport_of "$config" "$rslot")"; then
 				rm -f "$rfile"
 			elif [ $((now - rat)) -lt "$HYSTERIA_DISC_ROTATE_TIMEOUT" ]; then
 				hysteria_disc_check_schedule "$config" "$((now + HYSTERIA_DISC_ROTATE_STEP))"
@@ -2165,8 +2370,9 @@ hysteria_disc_maybe_rotate() {
 	while [ "$n" -le "$count" ]; do
 		if _hysteria_disc_slot_is_up "$config" "$n"; then
 			live_up=$((live_up + 1))
-			srv=$(hysteria_server_of "$config" "$n")
-			if [ -n "$srv" ] && ! _hysteria_disc_in_list "$srv" "$list" &&
+			tr=$(hysteria_transport_of "$config" "$n")
+			srv=$(_hysteria_disc_slot_endpoint "$config" "$n")
+			if [ -n "$srv" ] && ! _hysteria_disc_in_list "$srv" "$list" "$tr" &&
 				[ ! -f "$(hysteria_slot_rotate "$config" "$n")" ]; then
 				stale_count=$((stale_count + 1))
 				if [ "$HY_DISC_SLOT_ROLE" = member ] && [ -z "$stale_member" ]; then
@@ -2185,33 +2391,34 @@ hysteria_disc_maybe_rotate() {
 		return 0
 	fi
 
-	if ! _hysteria_disc_pick_unassigned "$config" "$count" "" "$list"; then
+	target="${stale_member:-$stale_holder}"
+	target_tr=$(hysteria_transport_of "$config" "$target")
+	if ! _hysteria_disc_pick_unassigned "$config" "$count" "" "$list" "$target_tr"; then
 		hysteria_disc_lock_release "$config"
 		return 0
 	fi
 
-	# Step 2: verify at least one unassigned replacement passes QUIC probe
+	# Step 2: verify at least one unassigned replacement passes reachability probe
 	# before proactively dropping a healthy live link.
 	if probed=$(_hysteria_disc_probe_cache_read "$config" 1 "$now"); then
 		:
 	else
 		if ! probed=$(_hysteria_disc_run_resolve "$config" "$ifname" strict); then
 			hysteria_disc_log warn \
-				"$config: in-tunnel DNS sees rotated servers, but no new server passed QUIC probe; keeping existing links"
+				"$config: in-tunnel DNS sees rotated servers, but no new server passed reachability probe; keeping existing links"
 			hysteria_disc_lock_release "$config"
 			return 0
 		fi
 		_hysteria_disc_probe_cache_write "$config" strict "$now" "$probed"
 	fi
 
-	if ! _hysteria_disc_pick_unassigned "$config" "$count" "" "$probed"; then
+	if ! _hysteria_disc_pick_unassigned "$config" "$count" "" "$probed" "$target_tr"; then
 		hysteria_disc_lock_release "$config"
 		return 0
 	fi
 
 	if [ -n "$stale_member" ]; then
-		target="$stale_member"
-		old_srv=$(hysteria_server_of "$config" "$target")
+		old_srv=$(_hysteria_disc_slot_endpoint "$config" "$target")
 		rotfile=$(hysteria_slot_rotate "$config" "$target")
 		tmp="$rotfile.$$"
 		rm -f "$tmp"
@@ -2228,11 +2435,9 @@ hysteria_disc_maybe_rotate() {
 			rm -f "$tmp"
 		fi
 	elif [ -n "$stale_holder" ] && [ -n "$stale_holder_pid" ]; then
-		target="$stale_holder"
-		old_srv=$(hysteria_server_of "$config" "$target")
+		old_srv=$(_hysteria_disc_slot_endpoint "$config" "$target")
 		if hysteria_disc_pid_is_client "$stale_holder_pid" &&
-			hysteria_slot_yaml_from_template "$tpl" "$(hysteria_slot_yaml "$config" "$target")" \
-				"$HY_DISC_PICK_ADDR" "$HY_DISC_PICK_ORIGIN" "$HY_DISC_EXPLICIT_SNI"; then
+			_hysteria_disc_write_slot "$config" "$target" "$tpl" "$HY_DISC_PICK_ADDR" "$HY_DISC_PICK_ORIGIN"; then
 			hysteria_backoff_clear "$config" "$target"
 			hysteria_lasterr_clear "$config" "$target"
 			printf '%s %s\n' "$target" "$now" > "$rfile" 2>/dev/null

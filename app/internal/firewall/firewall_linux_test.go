@@ -292,3 +292,41 @@ func TestUDPPortRedirectDestinationScope(t *testing.T) {
 		})
 	}
 }
+
+func TestSetupTCPPortRedirectCoexistsWithUDP(t *testing.T) {
+	for _, backend := range []string{"nftables", "iptables"} {
+		t.Run(backend, func(t *testing.T) {
+			t.Setenv(firewallBackendEnv, backend)
+			runner := &fakeRunner{paths: map[string]bool{"nft": true, "iptables": true}}
+			addr := &net.UDPAddr{IP: net.IPv4(1, 2, 3, 4), Port: 443}
+			ports := eUtils.PortUnion{{Start: 443, End: 443}, {Start: 20000, End: 50000}}
+
+			udpClean, err := setupUDPPortRedirectWithRunner(runner, addr, ports)
+			require.NoError(t, err)
+			tcpClean, err := setupTCPPortRedirectWithRunner(runner, addr, ports)
+			require.NoError(t, err)
+
+			joined := ""
+			for _, cmd := range runner.cmds {
+				joined += strings.Join(cmd, " ") + "\n"
+			}
+			if backend == "nftables" {
+				require.Contains(t, joined, "udp dport 20000-50000 redirect to :443")
+				require.Contains(t, joined, "tcp dport 20000-50000 redirect to :443")
+				// Tables must have distinct names so dual mode does not collide.
+				require.True(t, strings.HasPrefix(runner.cmds[0][4], "hysteria_"))
+				require.True(t, strings.HasPrefix(runner.cmds[5][4], "hysteria_"))
+				require.NotEqual(t, runner.cmds[0][4], runner.cmds[5][4])
+			} else {
+				require.Contains(t, joined, "-p udp --dport 20000:50000")
+				require.Contains(t, joined, "-p tcp --dport 20000:50000")
+				require.True(t, strings.HasPrefix(runner.cmds[0][5], "HYSTERIA-PR-"))
+				require.True(t, strings.HasPrefix(runner.cmds[4][5], "HYSTERIA-PR-"))
+				require.NotEqual(t, runner.cmds[0][5], runner.cmds[4][5])
+			}
+
+			require.NoError(t, tcpClean.Close())
+			require.NoError(t, udpClean.Close())
+		})
+	}
+}

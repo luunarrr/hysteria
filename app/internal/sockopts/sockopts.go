@@ -3,6 +3,7 @@ package sockopts
 import (
 	"fmt"
 	"net"
+	"syscall"
 )
 
 type SocketOptions struct {
@@ -13,9 +14,9 @@ type SocketOptions struct {
 
 // implemented in platform-specific files
 var (
-	bindInterfaceFunc       func(c *net.UDPConn, device string) error
-	firewallMarkFunc        func(c *net.UDPConn, fwmark uint32) error
-	fdControlUnixSocketFunc func(c *net.UDPConn, path string) error
+	bindInterfaceFunc       func(c syscall.RawConn, device string) error
+	firewallMarkFunc        func(c syscall.RawConn, fwmark uint32) error
+	fdControlUnixSocketFunc func(c syscall.RawConn, path string) error
 )
 
 func (o *SocketOptions) CheckSupported() (err error) {
@@ -63,6 +64,17 @@ func (o *SocketOptions) ListenUDPAddrNetwork(network string, addr *net.UDPAddr) 
 }
 
 func (o *SocketOptions) applyToUDPConn(c *net.UDPConn) error {
+	rconn, err := c.SyscallConn()
+	if err != nil {
+		return err
+	}
+	return o.ApplyToRawConn(rconn)
+}
+
+func (o *SocketOptions) ApplyToRawConn(c syscall.RawConn) error {
+	if o == nil {
+		return nil
+	}
 	if o.BindInterface != nil && bindInterfaceFunc != nil {
 		err := bindInterfaceFunc(c, *o.BindInterface)
 		if err != nil {

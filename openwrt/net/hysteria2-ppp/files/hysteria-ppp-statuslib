@@ -555,7 +555,7 @@ hysteria_status_json() {
 	local now claimsdir gate device_up bundle_state if_state
 	local st_gate st_gate_mode st_elapsed
 	local n links links_up members sup live spare pidfile supervisor
-	local server origin claim held age
+	local server origin transport claim held age
 	local st_pid st_role st_state st_since st_joined st_join_by
 	local cl_state cl_reason cl_detail
 	local by_pid by_rx by_tx by_rxpkts by_txpkts by_for by_histstep by_hist
@@ -622,6 +622,7 @@ hysteria_status_json() {
 	while [ "$n" -le "$meta_slots" ]; do
 		server=$(hysteria_server_of "$config" "$n")
 		origin=$(hysteria_origin_of "$config" "$n")
+		transport=$(hysteria_transport_of "$config" "$n")
 		[ "$n" = "$meta_mtu_slot" ] && mtu_server="$server"
 
 		claim=$(readlink "$claimsdir/$n" 2>/dev/null)
@@ -751,6 +752,7 @@ hysteria_status_json() {
 		entry="{\"slot\":$n"
 		[ -n "$server" ] && entry="$entry,\"server\":\"$(hysteria_json_escape "$server")\""
 		[ -n "$origin" ] && entry="$entry,\"origin\":\"$(hysteria_json_escape "$origin")\""
+		[ -n "$transport" ] && entry="$entry,\"transport\":\"$(hysteria_json_escape "$transport")\""
 		[ -n "$st_role" ] && entry="$entry,\"role\":\"$st_role\""
 		entry="$entry,\"state\":\"$state\""
 		[ "$held" = 1 ] && entry="$entry,\"pid\":$claim"

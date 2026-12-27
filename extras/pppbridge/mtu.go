@@ -224,9 +224,10 @@ func LinkMRUForPPPD(measured int, fragment bool) int {
 
 // MTUParams configures auto PPP MTU calculation.
 type MTUParams struct {
-	RemoteAddr  net.Addr
-	Salamander  bool
-	DataStreams int
+	RemoteAddr    net.Addr
+	Salamander    bool
+	DataStreams   int
+	ExtraOverhead int
 }
 
 // AutoPPPMTU calculates a PPP MTU for a path that has not been measured.
@@ -255,5 +256,5 @@ func AutoPPPMTU(p MTUParams) int {
 		p.Salamander = true
 	}
 
-	return CalculatePPPMTU(assumedWANMTU, isIPv6, p.Salamander, p.DataStreams)
+	return CalculatePPPMTU(assumedWANMTU-p.ExtraOverhead, isIPv6, p.Salamander, p.DataStreams)
 }
