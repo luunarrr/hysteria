@@ -1205,12 +1205,12 @@ _hysteria_dialgate_since_of() {
 # too, with "cannot_measure": the sweeper would release such a hold on its next
 # pass, and a hold taken to be dropped is an interface restarted for nothing.
 # hysteria_dialgate_confirmed succeeds when a connectivityd verdict confirms
-# the uplink has working reachability without a captive portal: either full
-# global internet or China mainland domestic reachability (holding only when
-# domestic connectivity is unreachable or behind a captive portal).
+# the uplink has working reachability without a captive portal: full global
+# internet, filtered (global web works with DNS poisoning), or China mainland
+# domestic reachability.
 hysteria_dialgate_confirmed() {
 	case "$1" in
-	full | chinamainland) return 0 ;;
+	full | filtered | chinamainland) return 0 ;;
 	esac
 	return 1
 }

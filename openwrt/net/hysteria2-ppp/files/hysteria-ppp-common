@@ -1061,17 +1061,63 @@ hysteria_claim_specific_slot() {
 	_hysteria_try_lock_slot "$config" "$count" "$want" "$rotor" "$dir"
 }
 
-hysteria_claim_slot() {
-	local config="$1" count="$2"
-	local dir n holder rotor start i=0 srv
+# _hysteria_cap_lock serialises concurrent claimants when max_active < count so
+# two supervisors cannot both count live_count < max_active and exceed the
+# concurrent link limit. Uses an atomic symlink to $$ with dead-owner reaping.
+_hysteria_cap_lock() {
+	local dir="$1" tries=0 owner
+
+	while [ "$tries" -lt 45 ]; do
+		if ln -s "$$" "$dir/.cap.lock" 2>/dev/null; then
+			return 0
+		fi
+		owner=$(readlink "$dir/.cap.lock" 2>/dev/null)
+		if [ -n "$owner" ] && ! kill -0 "$owner" 2>/dev/null; then
+			if mkdir "$dir/.cap.reap" 2>/dev/null; then
+				owner=$(readlink "$dir/.cap.lock" 2>/dev/null)
+				if [ -n "$owner" ] && ! kill -0 "$owner" 2>/dev/null; then
+					rm -f "$dir/.cap.lock"
+				fi
+				rmdir "$dir/.cap.reap" 2>/dev/null
+			fi
+			continue
+		fi
+		tries=$((tries + 1))
+		[ "$tries" -ge 40 ] && sleep 1
+	done
+	return 1
+}
+
+_hysteria_cap_unlock() {
+	local dir="$1" owner
+
+	owner=$(readlink "$dir/.cap.lock" 2>/dev/null)
+	[ "$owner" = "$$" ] && rm -f "$dir/.cap.lock"
+	return 0
+}
+
+_hysteria_claim_slot_body() {
+	local config="$1" count="$2" max_active="$3" dir="$4"
+	local n rotor start i=0 srv k live_count=0
 	local any_live=0 best_slot="" best_until=""
 
-	dir=$(hysteria_claims_dir "$config")
-	mkdir -p "$dir" 2>/dev/null
+	if [ "$max_active" -lt "$count" ]; then
+		k=1
+		while [ "$k" -le "$count" ]; do
+			if _hysteria_slot_live "$dir" "$k"; then
+				live_count=$((live_count + 1))
+				any_live=1
+			fi
+			k=$((k + 1))
+		done
+		if [ "$live_count" -ge "$max_active" ]; then
+			return 1
+		fi
+	fi
 
 	rotor=$(hysteria_rotor_file "$config")
 	start=0
-	if [ ! -f "$(hysteria_gate_file "$config")" ]; then
+	if [ ! -f "$(hysteria_gate_file "$config")" ] || [ "$max_active" -lt "$count" ]; then
 		[ -r "$rotor" ] && read -r start < "$rotor" 2>/dev/null
 		case "$start" in "" | *[!0-9]*) start=0 ;; esac
 	fi
@@ -1130,6 +1176,30 @@ hysteria_claim_slot() {
 	fi
 
 	return 1
+}
+
+hysteria_claim_slot() {
+	local config="$1" count="$2" max_active="${3:-$2}"
+	local dir rc
+
+	case "$max_active" in
+	"" | *[!0-9]*) max_active="$count" ;;
+	esac
+	[ "$max_active" -ge 1 ] || max_active=1
+	[ "$max_active" -le "$count" ] || max_active="$count"
+
+	dir=$(hysteria_claims_dir "$config")
+	mkdir -p "$dir" 2>/dev/null
+
+	if [ "$max_active" -lt "$count" ]; then
+		_hysteria_cap_lock "$dir" || return 1
+		_hysteria_claim_slot_body "$config" "$count" "$max_active" "$dir"
+		rc=$?
+		_hysteria_cap_unlock "$dir"
+		return "$rc"
+	fi
+
+	_hysteria_claim_slot_body "$config" "$count" "$max_active" "$dir"
 }
 
 # hysteria_claim_retarget points a claim we already hold at another pid, so that
@@ -2449,4 +2519,91 @@ hysteria_disc_maybe_rotate() {
 
 	hysteria_disc_lock_release "$config"
 	return 0
+}
+
+# ---------------------------------------------------------------------------
+# connectivityd ubus integration (schema 2):
+#   - hysteria_connectivity_signal: inform connectivityd of a possible link
+#     status change (debounced full test on connectivityd's side).
+#   - hysteria_connectivity_targets_sync: atomically register/replace this
+#     interface's LAC endpoints in group "hysteria:<config>".
+#   - hysteria_connectivity_targets_clear: remove group "hysteria:<config>".
+
+_hysteria_json_esc() {
+	printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
+}
+
+hysteria_connectivity_signal() {
+	local event="${1:-link_down}" reason="${2:-}" uplink="${3:-}"
+	local payload
+
+	command -v ubus >/dev/null 2>&1 || return 0
+
+	payload="{\"source\":\"hysteria\",\"event\":\"$(_hysteria_json_esc "$event")\""
+	[ -n "$reason" ] && payload="$payload,\"reason\":\"$(_hysteria_json_esc "$reason")\""
+	[ -n "$uplink" ] && payload="$payload,\"uplink\":\"$(_hysteria_json_esc "$uplink")\""
+	payload="$payload}"
+
+	ubus call connectivity signal "$payload" >/dev/null 2>&1 </dev/null &
+}
+
+hysteria_connectivity_targets_sync() {
+	local config="$1" count="${2:-1}"
+	local i=1 yaml srv host fam tid seen=" " items="" item
+
+	command -v ubus >/dev/null 2>&1 || return 0
+	[ -n "$config" ] || return 0
+
+	while [ "$i" -le "$count" ]; do
+		yaml=$(hysteria_slot_yaml "$config" "$i")
+		if [ -r "$yaml" ]; then
+			srv=$(sed -n 's/^[[:space:]]*server:[[:space:]]*//p' "$yaml" | head -n 1 | tr -d "\"'\r")
+			if [ -n "$srv" ]; then
+				host=""
+				case "$srv" in
+				\[*\]*)
+					host=$(printf '%s' "$srv" | sed -n 's/^\[\([^]]*\)\].*/\1/p')
+					fam="6"
+					;;
+				*:*)
+					host="${srv%%:*}"
+					fam="4"
+					;;
+				*)
+					host="$srv"
+					fam="any"
+					;;
+				esac
+
+				if [ -n "$host" ]; then
+					case "$seen" in
+					*" $host "*) ;;
+					*)
+						seen="$seen$host "
+						tid=$(printf 'lac-%s' "$host" | tr -c 'A-Za-z0-9_.-' '_' | cut -c 1-32)
+						# OPSEC: never send bare-IP HTTPS/TLS probes to LAC ports
+						# (camouflage/Fake-TCP/port-hop), and keep ping non-periodic
+						# so standby LACs are not beaconed on a 10s WAN cadence.
+						item="{\"id\":\"$(_hysteria_json_esc "$tid")\",\"label\":\"LAC $(_hysteria_json_esc "$host")\",\"probes\":[{\"method\":\"ping\",\"host\":\"$(_hysteria_json_esc "$host")\",\"family\":\"$fam\",\"periodic\":false}]}"
+						items="${items:+$items,}$item"
+						;;
+					esac
+				fi
+			fi
+		fi
+		i=$((i + 1))
+	done
+
+	ubus call connectivity targets_set "{\"group\":\"hysteria:$(_hysteria_json_esc "$config")\",\"targets\":[$items]}" \
+		>/dev/null 2>&1 </dev/null &
+}
+
+hysteria_connectivity_targets_clear() {
+	local config="$1"
+
+	command -v ubus >/dev/null 2>&1 || return 0
+	[ -n "$config" ] || return 0
+
+	ubus call connectivity targets_remove "{\"group\":\"hysteria:$(_hysteria_json_esc "$config")\"}" \
+		>/dev/null 2>&1 </dev/null &
 }

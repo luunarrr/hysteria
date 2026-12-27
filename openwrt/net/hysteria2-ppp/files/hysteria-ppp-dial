@@ -19,6 +19,7 @@ unset HYSTERIA_TEST_RUN_DIR
 
 CONFIG="$1"
 COUNT="$2"
+MAX_ACTIVE="${3:-$COUNT}"
 
 [ -n "$CONFIG" ] && [ -n "$COUNT" ] || exit 1
 
@@ -47,13 +48,13 @@ trap 'release; exit 130' INT
 
 if [ -n "$HY_FLOOR_SLOT" ]; then
 	SLOT=$(hysteria_claim_specific_slot "$CONFIG" "$COUNT" "$HY_FLOOR_SLOT") ||
-		SLOT=$(hysteria_claim_slot "$CONFIG" "$COUNT") || {
+		SLOT=$(hysteria_claim_slot "$CONFIG" "$COUNT" "$MAX_ACTIVE") || {
 		log err "no free server slot to dial"
 		exit 1
 	}
 	HYSTERIA_PPP_ADMISSION=off
 	export HYSTERIA_PPP_ADMISSION
-elif ! SLOT=$(hysteria_claim_slot "$CONFIG" "$COUNT"); then
+elif ! SLOT=$(hysteria_claim_slot "$CONFIG" "$COUNT" "$MAX_ACTIVE"); then
 	# Every server is already being dialled by a supervisor. Nothing useful is
 	# left to do here, and exiting hands pppd a hangup it will report normally.
 	log err "no free server slot to dial"

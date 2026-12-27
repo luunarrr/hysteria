@@ -24,6 +24,7 @@
 CONFIG="$1"
 IDX="$2"
 COUNT="$3"
+MAX_ACTIVE="${4:-$COUNT}"
 
 # Defined before anything that can fail, and tolerant of an HY_IFNAME that does
 # not exist yet, so that every check below can say why it exits. The handler
@@ -422,15 +423,20 @@ while :; do
 		continue
 	fi
 
-	# Claimed per attempt, not once at startup. With N supervisors and N servers
-	# one supervisor finds nothing free -- that is the one covering the slot the
-	# holder is using, and it starts dialling the moment the holder gives it up.
-	if ! SLOT=$(hysteria_claim_slot "$CONFIG" "$COUNT"); then
+	# Claimed per attempt, not once at startup. With active_limit supervisors
+	# over a pool of COUNT slots, one supervisor finds no active slot budget
+	# left -- that is the spare covering whichever slot drops next, rotating
+	# across all COUNT LACs when MAX_ACTIVE < COUNT.
+	if ! SLOT=$(hysteria_claim_slot "$CONFIG" "$COUNT" "$MAX_ACTIVE"); then
 		SLOT=""
 		# Said once, because it is permanent and because its absence is actively
 		# misleading: an operator counting "dialling" lines against configured
 		# servers always comes up one short, and nothing else explains why.
-		announce spare "every server is already dialled, standing by as the spare"
+		if [ "$MAX_ACTIVE" -lt "$COUNT" ] 2>/dev/null; then
+			announce spare "active link limit ($MAX_ACTIVE of $COUNT slots) reached, standing by as the spare"
+		else
+			announce spare "every server is already dialled, standing by as the spare"
+		fi
 		hysteria_disc_maybe_rotate "$CONFIG" "$COUNT" "$HY_IFNAME"
 		sleep 5
 		continue
@@ -546,6 +552,7 @@ while :; do
 		if hysteria_disc_apply_rotate "$CONFIG" "$SLOT"; then
 			hysteria_backoff_clear "$CONFIG" "$SLOT"
 			hysteria_lasterr_clear "$CONFIG" "$SLOT"
+			hysteria_connectivity_targets_sync "$CONFIG" "$COUNT"
 			backoff=0
 		fi
 		rm -f "$(hysteria_slot_rotate "$CONFIG" "$SLOT")"
@@ -630,6 +637,7 @@ while :; do
 	# come up.
 	if [ "$joined" != 0 ]; then
 		hysteria_lasterr_write "$CONFIG" "$SLOT" "${reason:-LINK_DOWN}" "$detail"
+		hysteria_connectivity_signal link_down "${reason:-LINK_DOWN}"
 	elif [ -z "$reason" ]; then
 		reason="MLPPP_JOIN_REFUSED"
 	fi
@@ -659,6 +667,7 @@ while :; do
 
 	hysteria_pins_sweep "$CONFIG" "$SLOT"
 	if gate_open && hysteria_disc_refresh_dead_slot "$CONFIG" "$SLOT" "$COUNT" "$HY_IFNAME"; then
+		hysteria_connectivity_targets_sync "$CONFIG" "$COUNT"
 		backoff=0
 	fi
 	hysteria_release_slot "$CONFIG" "$SLOT"

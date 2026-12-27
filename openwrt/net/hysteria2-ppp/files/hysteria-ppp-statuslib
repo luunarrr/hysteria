@@ -550,8 +550,9 @@ hysteria_status_names() {
 # See _hysteria_status_mtu_readable.
 hysteria_status_json() {
 	local config="$1"
-	local meta_ifname="" meta_multilink=0 meta_slots=1 meta_mtu=""
+	local meta_ifname="" meta_multilink=0 meta_slots=1 meta_max_links="" meta_mtu=""
 	local meta_bundle_mtu="" meta_bundle="" meta_endpoint="" meta_servers_ignored=0
+	local links_target=""
 	local now claimsdir gate device_up bundle_state if_state
 	local st_gate st_gate_mode st_elapsed
 	local n links links_up members sup live spare pidfile supervisor
@@ -579,6 +580,15 @@ hysteria_status_json() {
 	esac
 	[ "$meta_slots" -ge 1 ] || meta_slots=1
 	[ "$meta_slots" -le "$HYSTERIA_STATUS_MAX_LINKS" ] || meta_slots=$HYSTERIA_STATUS_MAX_LINKS
+	links_target="$meta_slots"
+	case "$meta_max_links" in
+	"" | *[!0-9]*) ;;
+	*)
+		if [ "$meta_max_links" -ge 1 ] && [ "$meta_max_links" -lt "$meta_slots" ]; then
+			links_target="$meta_max_links"
+		fi
+		;;
+	esac
 	case "$meta_servers_ignored" in
 	"" | *[!0-9]*) meta_servers_ignored=0 ;;
 	esac
@@ -712,7 +722,7 @@ hysteria_status_json() {
 			state=refused
 		elif [ -n "$st_state" ]; then
 			state=dialling
-		elif [ "$meta_multilink" != 1 ] && [ "$device_up" = 1 ]; then
+		elif [ "$meta_multilink" != 1 ] && [ "$meta_slots" -le 1 ] && [ "$device_up" = 1 ]; then
 			# Single server: no pool, no supervisor, nothing that writes a state file,
 			# so a client too old to write one leaves the device as the only evidence.
 			# Reported as connected, never as carrying -- there is no bundle here for
@@ -915,7 +925,8 @@ hysteria_status_json() {
 		[ -n "$dev_rxpkts" ] && printf ',"rx_packets":%s' "$dev_rxpkts"
 		[ -n "$dev_txpkts" ] && printf ',"tx_packets":%s' "$dev_txpkts"
 	fi
-	printf ',"links_configured":%s,"links_up":%s' "$meta_slots" "$links_up"
+	printf ',"links_configured":%s,"links_up":%s' "$links_target" "$links_up"
+	[ "$links_target" -lt "$meta_slots" ] && printf ',"links_pool":%s' "$meta_slots"
 	printf ',"servers_ignored":%s' "$meta_servers_ignored"
 	printf ',"supervisors_spare":%s' "$spare"
 	[ -n "$st_gate" ] && printf ',"gate":%s' "$st_gate"

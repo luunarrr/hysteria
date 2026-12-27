@@ -940,5 +940,71 @@ has "14m. Fake-TCP slot YAML receives pre-derived faketcp.secret" \
 	"$(said "$RUN/hysteria-$CFG-2.yaml")" "    secret: 'QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI=';"
 rm -f "$BIN/hysteria2-ppp.derive_out" "$BIN/hysteria2-ppp.derive_seen"
 
+# --- 15. max_links with DNS SD keeps all LACs in rotation pool ----------------
+
+fresh
+rm -f "$BIN/hysteria2-ppp-link.seen"
+json_init
+json_add_string proto hysteria
+json_add_string server 'pool.example.net'
+json_add_string auth 'token-1'
+json_add_string username 'user@example.net'
+json_add_string password 'pass word'
+json_add_string dns_discovery '1'
+json_add_string max_links '2'
+printf '198.51.100.11:443\tpool.example.net\n198.51.100.12:443\tpool.example.net\n198.51.100.13:443\tpool.example.net\n198.51.100.14:443\tpool.example.net\n198.51.100.15:443\tpool.example.net\n' \
+	> "$BIN/hysteria2-ppp.resolve_out"
+run_setup
+sleep 1
+chk "15a. DNS SD with max_links=2 keeps all 5 LAC slots instead of truncating" \
+	"$SETUP_RC|$(meta_line multilink)|$(meta_line slots)|$(meta_line max_links)|$([ -f "$RUN/hysteria-$CFG-5.yaml" ] && echo ok || echo missing)" \
+	"0|1|5|2|ok"
+has "15b. holder dialer receives full 5-slot pool and max_active=2" \
+	"$(pty_word)" "hysteria2-ppp-dial '$CFG' '5' '2'"
+chk "15c. only max_links=2 supervisors are spawned, each with pool=5 cap=2" \
+	"$(sort "$BIN/hysteria2-ppp-link.seen" | tr '\n' ';')" \
+	"$CFG 1 5 2;$CFG 2 5 2;"
+
+# max_links=1 with DNS SD keeps all discovered LACs in a single-link rotation pool.
+fresh
+rm -f "$BIN/hysteria2-ppp-link.seen"
+json_init
+json_add_string proto hysteria
+json_add_string server 'pool.example.net'
+json_add_string auth 'token-1'
+json_add_string username 'user@example.net'
+json_add_string password 'pass word'
+json_add_string dns_discovery '1'
+json_add_string max_links '1'
+printf '198.51.100.11:443\tpool.example.net\n198.51.100.12:443\tpool.example.net\n198.51.100.13:443\tpool.example.net\n198.51.100.14:443\tpool.example.net\n' \
+	> "$BIN/hysteria2-ppp.resolve_out"
+run_setup
+chk "15d. DNS SD with max_links=1 keeps all 4 LACs and disables multilink" \
+	"$SETUP_RC|$(meta_line multilink)|$(meta_line slots)|$(meta_line max_links)|$([ -f "$RUN/hysteria-$CFG-4.yaml" ] && echo ok || echo missing)" \
+	"0|0|4|1|ok"
+has "15e. single-link DNS SD pool still uses rotating dialer across all 4 LACs" \
+	"$(pty_word)" "hysteria2-ppp-dial '$CFG' '4' '1'"
+chk "15f. max_links=1 spawns zero member supervisors" \
+	"$([ -s "$BIN/hysteria2-ppp-link.seen" ] && echo spawned || echo none)" "none"
+
+# Dual transport with DNS SD + max_links=2 keeps all LACs (UDP + Fake-TCP), not just LAC 1.
+fresh
+rm -f "$BIN/hysteria2-ppp-link.seen"
+json_init
+json_add_string proto hysteria
+json_add_string server 'pool.example.net'
+json_add_string auth 'token-1'
+json_add_string username 'user@example.net'
+json_add_string password 'pass word'
+json_add_string dns_discovery '1'
+json_add_string transport 'dual'
+json_add_string max_links '2'
+printf '198.51.100.11:443\tpool.example.net\n198.51.100.12:443\tpool.example.net\n198.51.100.13:443\tpool.example.net\n' \
+	> "$BIN/hysteria2-ppp.resolve_out"
+run_setup
+chk "15g. dual-transport DNS SD with max_links=2 keeps all 6 slots (3 LACs x 2)" \
+	"$SETUP_RC|$(meta_line slots)|$(meta_line max_links)|$([ -f "$RUN/hysteria-$CFG-6.yaml" ] && echo ok || echo missing)" \
+	"0|6|2|ok"
+
 DONE=1
 exit $fail

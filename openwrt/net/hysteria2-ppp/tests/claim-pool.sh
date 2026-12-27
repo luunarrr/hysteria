@@ -301,4 +301,45 @@ hysteria_floor_record "$CFG" "198.51.100.2:443" "LINK_DOWN" ""
 chk "19e. pure LINK_DOWN cycle does not fail open" \
 	"$(hysteria_floor_pick "$CFG" 2 "" && echo open || echo gated)" "gated"
 
+# Capped concurrency (max_active < count): enforces concurrent limit while
+# rotating across ALL slots in the pool (even after bundle gate is open).
+reset
+: > "$(hysteria_gate_file "$CFG")"
+c1=$(hysteria_claim_slot "$CFG" 5 2)
+c2=$(hysteria_claim_slot "$CFG" 5 2)
+if c3=$(hysteria_claim_slot "$CFG" 5 2); then
+	chk "20a. max_active=2 caps live claims over 5-slot pool" "claimed $c3" "refused"
+else
+	chk "20a. max_active=2 claims first two slots and refuses 3rd" "$c1$c2" "12"
+fi
+
+# Releasing one slot rotates to slots 3 -> 4 -> 5 -> 1 -> 2 across all 5 LACs
+# even with the bundle gate open.
+hysteria_release_slot "$CFG" "$c2"
+c3=$(hysteria_claim_slot "$CFG" 5 2)
+hysteria_release_slot "$CFG" "$c1"
+c4=$(hysteria_claim_slot "$CFG" 5 2)
+hysteria_release_slot "$CFG" "$c3"
+c5=$(hysteria_claim_slot "$CFG" 5 2)
+hysteria_release_slot "$CFG" "$c4"
+c6=$(hysteria_claim_slot "$CFG" 5 2)
+hysteria_release_slot "$CFG" "$c5"
+c7=$(hysteria_claim_slot "$CFG" 5 2)
+chk "20b. capped pool rotates across all 5 LACs with gate open" "$c3$c4$c5$c6$c7" "34512"
+
+# Concurrent contention under max_active < count: 12 simultaneous claimants
+# over 6 slots with max_active=2 must produce at most 2 distinct winners.
+reset
+: > "$OUT"
+i=0
+while [ "$i" -lt 12 ]; do
+	( s=$(hysteria_claim_slot "$CFG" 6 2) && echo "$s" >> "$OUT" ) &
+	i=$((i + 1))
+done
+wait
+chk "20c. capped contention: no slot issued twice" \
+	"$(sort "$OUT" | tr -d '\n')" "$(sort -u "$OUT" | tr -d '\n')"
+chk "20d. capped contention: at most max_active=2 winners" \
+	"$(wc -l < "$OUT" | tr -d ' ')" "2"
+
 exit $fail

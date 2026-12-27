@@ -1417,10 +1417,11 @@ proto_hysteria_setup() {
 		fi
 	fi
 
-	local cfgfile slot_count=1 capped=0
+	local cfgfile slot_count=1 active_limit=1 capped=0
 
 	if [ -n "$config_file" ]; then
 		cfgfile="$config_file"
+		active_limit=1
 	elif [ "$dns_discovery" = 1 ]; then
 		local resolve_cfg="/var/run/hysteria-$config-resolve.yaml"
 		local resolved_out="" resolve_rc=0 n=1 total_discovered=0
@@ -1485,7 +1486,7 @@ proto_hysteria_setup() {
 			if [ "$mp_off" = 1 ]; then
 				[ "$n" -eq 1 ] || continue
 			fi
-			if [ "$n" -gt "$link_limit" ]; then
+			if [ "$n" -gt "$HYSTERIA_MAX_LINKS" ]; then
 				capped=1
 				continue
 			fi
@@ -1515,7 +1516,7 @@ proto_hysteria_setup() {
 				n=$((n + 1))
 			else
 				# Dual mode: interleave UDP + Fake-TCP per node (IPv4 and IPv6)
-				# so both transports share the active link ceiling evenly.
+				# so both transports share the candidate rotation pool evenly.
 				if ! hysteria_write_config "$(hysteria_slot_yaml "$config" "$n")" \
 					"$disc_addr" "$disc_origin" "udp"; then
 					rm -f "$resolve_cfg"
@@ -1525,7 +1526,7 @@ proto_hysteria_setup() {
 				fi
 				n=$((n + 1))
 				if [ "$mp_off" = 0 ]; then
-					if [ "$n" -le "$link_limit" ]; then
+					if [ "$n" -le "$HYSTERIA_MAX_LINKS" ]; then
 						ft_addr="$disc_addr"
 						ft_strip_hop=0
 						if [ -n "$faketcp_port" ]; then
@@ -1549,9 +1550,14 @@ proto_hysteria_setup() {
 $resolved_out
 EOF
 		slot_count=$((n - 1))
-		if [ "$capped" = 1 ]; then
+		active_limit="$link_limit"
+		[ "$active_limit" -gt "$slot_count" ] && active_limit="$slot_count"
+		if [ "$slot_count" -gt "$active_limit" ]; then
 			logger -t hysteria -p daemon.notice \
-				"$config: capped bundle at $link_limit links (max_links=${max_links:-auto})"
+				"$config: keeping all $slot_count discovered LAC slots in rotation pool with at most $active_limit concurrent links (max_links=${max_links:-auto})"
+		elif [ "$capped" = 1 ]; then
+			logger -t hysteria -p daemon.notice \
+				"$config: capped discovered LAC pool at $HYSTERIA_MAX_LINKS slots"
 		fi
 		if [ "$slot_count" -lt 1 ]; then
 			rm -f "$resolve_cfg"
@@ -1563,13 +1569,14 @@ EOF
 		case "$multilink" in
 		0 | no | off | false)
 			use_mp=0
+			active_limit=1
 			hysteria_extra_count=$((total_discovered - 1))
 			;;
 		1 | yes | on | true)
 			use_mp=1
 			;;
 		*)
-			if [ "$slot_count" -gt 1 ]; then
+			if [ "$active_limit" -gt 1 ] && [ "$slot_count" -gt 1 ]; then
 				use_mp=1
 			else
 				use_mp=0
@@ -1698,6 +1705,7 @@ EOF
 		done
 		set +f
 		slot_count=$((n - 1))
+		active_limit="$slot_count"
 		if [ "$capped" = 1 ]; then
 			logger -t hysteria -p daemon.notice \
 				"$config: capped bundle at $link_limit links (max_links=${max_links:-auto})"
@@ -1742,6 +1750,7 @@ EOF
 	fi
 	[ "$use_mp" = 1 ] && bundle_mtu=$((link_mru - HYSTERIA_MP_OVERHEAD))
 	hysteria_ipv6_apply "$config" "$link_mru" "$use_mp" "$HYSTERIA_LEARNED_SLOT"
+	[ -n "$config_file" ] || hysteria_connectivity_targets_sync "$config" "$slot_count"
 
 	# ppp.sh names the device "${proto}-${config}" unless the config carries a
 	# pppname, which would make this one "hysteria-wan". Default it to the shorter
@@ -1945,6 +1954,7 @@ EOF
 			echo "ifname=$pppname"
 			echo "multilink=$use_mp"
 			echo "slots=$slot_count"
+			[ "$active_limit" -lt "$slot_count" ] && echo "max_links=$active_limit"
 			# link_mru rather than the configured mtu: this file answers "what is
 			# this interface", and after a session has measured the path those are
 			# different numbers. Reporting the ceiling here showed an MTU no packet
@@ -2013,17 +2023,17 @@ EOF
 	pty_mtu=$(hysteria_pty_mtu_env "$(hysteria_slot_mtu "$config" 1)" "$cfgfile")
 	local pty_cmd="GOGC='$HYSTERIA_CLIENT_GOGC' GOMEMLIMIT='$HYSTERIA_CLIENT_GOMEMLIMIT' HYSTERIA_PPP_STATUS='$statusfile' HYSTERIA_PPP_STATE='$(hysteria_slot_client "$config" 1)' ${pty_mtu}HYSTERIA_PPP_BYTES='$(hysteria_slot_bytes "$config" 1)' ${pty_admission}$pty_pin/usr/bin/hysteria2-ppp client -c '$cfgfile'$pty_err"
 
-	if [ "$use_mp" = 1 ]; then
-		# Under MP this pppd does not dial a fixed server. It claims one from the
-		# pool, so that losing its transport costs one link's share rather than
-		# the whole bundle: it stays alive in pppd's bundle-master phase holding
-		# the device, its slot returns to the pool, and a supervisor redials that
-		# server as an ordinary member.
+	if [ "$use_mp" = 1 ] || [ "$slot_count" -gt 1 ]; then
+		# Under MP (or a single-link rotation pool with multiple discovered LACs),
+		# this pppd does not dial a fixed server. It claims one from the pool,
+		# rotating across all discovered LACs up to active_limit concurrent links.
 		#
 		# Deliberately no "kill -TERM $PPID" here. Signalling pppd when the
 		# transport dies is what turns one server's loss into a full rebuild, and
 		# that is exactly the asymmetry this design removes.
-		pty_cmd="${dial_floor}HY_ROUTE_PIN='$route_pin' /usr/libexec/hysteria2-ppp-dial '$config' '$slot_count'"
+		local dial_cap=""
+		[ "$active_limit" -lt "$slot_count" ] && dial_cap=" '$active_limit'"
+		pty_cmd="${dial_floor}HY_ROUTE_PIN='$route_pin' /usr/libexec/hysteria2-ppp-dial '$config' '$slot_count'${dial_cap}"
 	fi
 
 	if [ "$use_mp" = 1 ]; then
@@ -2077,17 +2087,23 @@ EOF
 			hysteria_env_line HY_ROUTE_PIN "$route_pin"
 		} >> "$lenv"
 
-		# One supervisor per configured server. With the pool holding one slot for
-		# whichever pppd netifd runs, exactly one supervisor idles -- and that one
-		# is what picks up the holder's server the moment its link drops.
+		# One supervisor per concurrent active link slot (active_limit, which
+		# equals slot_count unless max_links caps concurrency over a larger DNS SD
+		# LAC rotation pool). With the pool holding one slot for the holder pppd,
+		# active_limit - 1 supervisors run member links and one stands by as spare
+		# to pick up the next LAC in the rotation whenever a link drops.
 		#
 		# Detached on purpose. netifd signals the one process it started and never
 		# walks the tree below it, so a supervisor that stayed this script's child
 		# would simply be orphaned when the script exits; making that explicit, and
 		# recording the pid, is what lets teardown reach it again.
 		local sup=1
-		while [ "$sup" -le "$slot_count" ]; do
-			/usr/libexec/hysteria2-ppp-link "$config" "$sup" "$slot_count" >/dev/null 2>&1 &
+		while [ "$sup" -le "$active_limit" ]; do
+			if [ "$active_limit" -lt "$slot_count" ]; then
+				/usr/libexec/hysteria2-ppp-link "$config" "$sup" "$slot_count" "$active_limit" >/dev/null 2>&1 &
+			else
+				/usr/libexec/hysteria2-ppp-link "$config" "$sup" "$slot_count" >/dev/null 2>&1 &
+			fi
 			echo $! > "$(hysteria_sup_pid "$config" "$sup")"
 			sup=$((sup + 1))
 		done
@@ -2203,8 +2219,11 @@ proto_hysteria_teardown() {
 	"") ;;
 	*)
 		( proto_notify_error "$config" "$reason" )
+		hysteria_connectivity_signal link_down "$reason"
 		;;
 	esac
+
+	hysteria_connectivity_targets_clear "$config"
 
 	ppp_generic_teardown "$@"
 

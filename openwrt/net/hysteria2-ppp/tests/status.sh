@@ -1244,6 +1244,26 @@ chk "23g. DNS-discovered slot includes origin in link status JSON" \
 	"$(printf '%s' "$doc" | sed -n 's/.*"slot":1,"server":"srv1.example.com:443","origin":"\([^"]*\)".*/\1/p')" \
 	"pool.example.net"
 
+# A DNS SD rotation pool capped by max_links reports links_configured=max_links
+# and links_pool=slots while exposing every slot in links[].
+reset
+{
+	echo "ifname=hy-$CFG"
+	echo "multilink=1"
+	echo "slots=4"
+	echo "max_links=2"
+	echo "mtu=1399"
+	echo "bundle_mtu=1393"
+	echo "bundle=hysteria-$CFG"
+} > "$(hysteria_meta_file "$CFG")"
+printf "server: 'srv4.example.com:443'\n" > "$(hysteria_slot_yaml "$CFG" 4)"
+seed_carrying 1 holder
+seed_carrying 2 member
+doc=$(status_json "$CFG")
+chk "23h. capped DNS SD pool reports links_configured=2, links_pool=4, links_up=2" \
+	"$(top "$doc" links_configured)|$(top "$doc" links_pool)|$(top "$doc" links_up)" \
+	"2|4|2"
+
 # --- 24. every document is valid JSON -----------------------------------------
 
 # Each document that a case above read through status_json, status_one_json or
