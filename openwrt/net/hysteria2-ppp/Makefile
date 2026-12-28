@@ -89,7 +89,7 @@ define Package/hysteria2-ppp
   # Makefile. The OpenWrt build does not stop on a dependency it cannot find:
   # it builds the package, and the package then names a dependency no
   # repository can satisfy and cannot be installed.
-  DEPENDS:=$(GO_ARCH_DEPENDS) +ca-bundle +rpcd +ppp-multilink +connectivityd
+  DEPENDS:=$(GO_ARCH_DEPENDS) +ca-bundle +rpcd +ppp-multilink +connectivityd +ucode +ucode-mod-ubus +ucode-mod-uloop +ucode-mod-fs +ucode-mod-socket
 endef
 
 define Package/hysteria2-ppp/description
@@ -436,6 +436,12 @@ define Package/hysteria2-ppp/install
 
 	$(INSTALL_DIR) $(1)/usr/libexec/rpcd
 	$(INSTALL_BIN) ./files/hysteria-rpcd $(1)/usr/libexec/rpcd/hysteria
+
+	$(INSTALL_DIR) $(1)/usr/share/ucode/hysteria
+	$(INSTALL_DATA) ./files/hysteria-state.uc $(1)/usr/share/ucode/hysteria/state.uc
+
+	$(INSTALL_DIR) $(1)/usr/sbin
+	$(INSTALL_BIN) ./files/hysteria-mgr $(1)/usr/sbin/hysteria-mgr
 
 	$(INSTALL_DIR) $(1)/usr/bin
 	$(INSTALL_BIN) ./files/hysteria-ppp-status $(1)/usr/bin/hysteria-ppp-status

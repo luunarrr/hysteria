@@ -947,18 +947,57 @@ hysteria_floor_record() {
 	return 0
 }
 
+# _hysteria_pppd_exit_reason maps a non-zero pppd exit code (passed by netifd
+# in $ERROR) to a structured reason code when the Hysteria client did not write
+# one (for example, pppd hit LCP timeout and signalled the client mid-connect).
+_hysteria_pppd_exit_reason() {
+	case "$1" in
+	2) echo "OPTION_ERROR" ;;
+	3) echo "NOT_ROOT" ;;
+	4) echo "NO_KERNEL_SUPPORT" ;;
+	5) echo "USER_REQUEST" ;;
+	6) echo "LOCK_FAILED" ;;
+	7) echo "OPEN_FAILED" ;;
+	8) echo "CONNECT_FAILED" ;;
+	9) echo "PTYCMD_FAILED" ;;
+	10) echo "NEGOTIATION_FAILED" ;;
+	11) echo "PEER_AUTH_FAILED" ;;
+	12) echo "IDLE_TIMEOUT" ;;
+	13) echo "CONNECT_TIME" ;;
+	14) echo "CALLBACK" ;;
+	15) echo "PEER_DEAD" ;;
+	16) echo "HANGUP" ;;
+	17) echo "LOOPBACK" ;;
+	18) echo "INIT_FAILED" ;;
+	19) echo "AUTH_TOPEER_FAILED" ;;
+	20) echo "TRAFFIC_LIMIT" ;;
+	21) echo "CNID_AUTH_FAILED" ;;
+	*) echo "LINK_DOWN" ;;
+	esac
+}
+
 # hysteria_floor_harvest inspects the holder slot before teardown wipes per-slot
 # files, exposing HY_HOLDER_REASON and HY_HOLDER_DETAIL for teardown logging and
 # recording failed holder bring-ups into .floor (or clearing .floor when a
-# session actually came up).
+# session actually came up or the operator stopped the interface).
+#
+# Optional $2 is netifd's $ERROR (pppd's exit status). When pppd ends first
+# (e.g. 30s LCP timeout) and signals the client while connecting, the client
+# exits cleanly without writing .client; $2 (or a dead holder pid when no
+# client state exists) still proves the attempt failed so the next setup moves
+# to the next slot instead of re-dialling the same one. Conversely, a user
+# ifdown invokes teardown with $ERROR empty while the holder process is still
+# alive (or with pppd exit 5 USER_REQUEST), which clears .floor so the next
+# ifup starts fresh without skipping a good candidate.
 hysteria_floor_harvest() {
-	local config="$1"
-	local holder_slot="" n=1 stfile key value role=""
+	local config="$1" teardown_err="${2:-}"
+	local holder_slot="" n=1 stfile key value role="" st_pid="" holder_pid=""
 	local clfile cl_state="" cl_reason="" cl_detail=""
-	local srv="" metafile meta_cfg=""
+	local srv="" metafile meta_cfg="" claimsdir claim=""
 
 	HY_HOLDER_REASON=""
 	HY_HOLDER_DETAIL=""
+	HY_USER_STOP=0
 	[ -n "$config" ] || return 0
 
 	if [ -f "$(hysteria_gate_file "$config")" ]; then
@@ -970,13 +1009,16 @@ hysteria_floor_harvest() {
 		stfile=$(hysteria_slot_state "$config" "$n")
 		if [ -r "$stfile" ]; then
 			role=""
+			st_pid=""
 			while IFS='=' read -r key value; do
 				case "$key" in
 				role) role="$value" ;;
+				pid) st_pid="$value" ;;
 				esac
 			done 2>/dev/null < "$stfile"
 			if [ "$role" = holder ]; then
 				holder_slot="$n"
+				holder_pid="$st_pid"
 				break
 			fi
 		fi
@@ -985,7 +1027,16 @@ hysteria_floor_harvest() {
 	if [ -z "$holder_slot" ] && [ -r "$(hysteria_slot_client "$config" 1)" ]; then
 		holder_slot=1
 	fi
-	[ -n "$holder_slot" ] || return 0
+	if [ -z "$holder_slot" ]; then
+		# User ifdown before any holder slot was claimed (or after clean stop).
+		case "$teardown_err" in
+		"" | 0 | 5)
+			HY_USER_STOP=1
+			hysteria_floor_clear "$config"
+			;;
+		esac
+		return 0
+	fi
 
 	clfile=$(hysteria_slot_client "$config" "$holder_slot")
 	if [ -r "$clfile" ]; then
@@ -1004,17 +1055,56 @@ hysteria_floor_harvest() {
 		hysteria_floor_clear "$config"
 		return 0
 	fi
-	[ "$cl_state" = down ] || return 0
 
 	case "$cl_reason" in
 	AUTH_FAILED | NO_ROUTE)
 		hysteria_floor_clear "$config"
 		return 0
 		;;
-	"")
-		cl_reason="LINK_DOWN"
-		;;
 	esac
+
+	if [ "$cl_state" != down ]; then
+		# Explicit clean / user-requested stop: never poison .floor for next ifup.
+		case "$teardown_err" in
+		0 | 5)
+			HY_USER_STOP=1
+			hysteria_floor_clear "$config"
+			return 0
+			;;
+		"")
+			# No pppd exit code from netifd. If the holder process is still alive
+			# when teardown runs, netifd is executing a user ifdown/reload before
+			# sending SIGTERM via proto_kill_command — clear .floor so the next
+			# ifup does not skip a good server.
+			claimsdir=$(hysteria_claims_dir "$config")
+			claim=$(readlink "$claimsdir/$holder_slot" 2>/dev/null)
+			[ -n "$claim" ] && holder_pid="$claim"
+			case "$holder_pid" in
+			"" | *[!0-9]*) ;;
+			*)
+				if kill -0 "$holder_pid" 2>/dev/null; then
+					HY_USER_STOP=1
+					hysteria_floor_clear "$config"
+					return 0
+				fi
+				;;
+			esac
+			cl_reason="LINK_DOWN"
+			HY_HOLDER_REASON="$cl_reason"
+			;;
+		*[!0-9]*)
+			cl_reason="LINK_DOWN"
+			HY_HOLDER_REASON="$cl_reason"
+			;;
+		*)
+			cl_reason=$(_hysteria_pppd_exit_reason "$teardown_err")
+			HY_HOLDER_REASON="$cl_reason"
+			;;
+		esac
+	elif [ -z "$cl_reason" ]; then
+		cl_reason="LINK_DOWN"
+		HY_HOLDER_REASON="$cl_reason"
+	fi
 
 	srv=$(hysteria_slot_key "$config" "$holder_slot")
 	if [ -z "$srv" ]; then

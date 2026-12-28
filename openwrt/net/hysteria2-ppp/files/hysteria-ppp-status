@@ -171,9 +171,10 @@ state_text() {
 	case "$1" in
 	carrying) echo "in bundle" ;;
 	connected) echo "connected" ;;
-	dialling) echo "connecting" ;;
+	dialling | connecting) echo "connecting" ;;
 	refused) echo "refused by bundle" ;;
 	retrying) echo "retrying" ;;
+	failed) echo "failed" ;;
 	blocked) echo "stopped" ;;
 	*) echo "idle" ;;
 	esac
@@ -316,16 +317,36 @@ seen_gated=0
 seen_degraded=0
 seen_ok=0
 
+mgr_fetch_names() {
+	[ -z "${HYSTERIA_TEST_RUN_DIR:-}" ] || return 1
+	command -v ubus >/dev/null 2>&1 || return 1
+	command -v jsonfilter >/dev/null 2>&1 || return 1
+	local out
+	out=$(ubus call hysteria.mgr interfaces '{}' 2>/dev/null) || return 1
+	[ -n "$out" ] || return 1
+	printf '%s' "$out" | jsonfilter -q -e '@.interfaces[*]'
+}
+
+mgr_fetch_one() {
+	[ -z "${HYSTERIA_TEST_RUN_DIR:-}" ] || return 1
+	command -v ubus >/dev/null 2>&1 || return 1
+	hysteria_status_valid_name "$1" || return 1
+	local out
+	out=$(ubus call hysteria.mgr status "{\"interface\":\"$1\"}" 2>/dev/null) || return 1
+	[ -n "$out" ] && [ "$out" != "{}" ] || return 1
+	printf '%s\n' "$out" | tr -d '\n'
+}
+
 names="$*"
 
-[ -n "$names" ] || names=$(hysteria_status_names)
+[ -n "$names" ] || names=$(mgr_fetch_names) || names=$(hysteria_status_names)
 [ -n "$names" ] || {
 	echo "no hysteria interface is set up, waiting on the dial gate or held by it" >&2
 	exit 2
 }
 
 for name in $names; do
-	doc=$(hysteria_status_one_json "$name") || {
+	doc=$(mgr_fetch_one "$name") || doc=$(hysteria_status_one_json "$name") || {
 		echo "$name: not an interface name" >&2
 		seen_down=1
 		continue

@@ -1,0 +1,1518 @@
+#!/usr/bin/ucode -R
+// Resident coordinator for Hysteria 2 PPP / Multilink PPP interfaces.
+//
+// Owns the single authoritative state table for every Hysteria interface:
+//   - Receives real-time JSON event datagrams from hysteria2-ppp clients
+//     over /var/run/hysteria-mgr.sock (dialing, route_pin, session_up, stats,
+//     session_down, signalled).
+//   - Coordinates deterministic top-down sequential dialing (slot 1 -> N),
+//     direct carrying -> failed transitions without immediate re-dial on the
+//     same slot, persistent per-slot For / RX / TX / last_event across redials,
+//     and single-flight DNS SD repopulation on link drop and end-of-pass.
+//   - Supervises member pppd processes directly via uloop.process (no shell
+//     supervisor loops, no symlink claim races).
+//   - Publishes schema 2 status directly on ubus as "hysteria.mgr".
+
+let fs = require('fs');
+let ubus = require('ubus');
+let uloop = require('uloop');
+let sock_mod = null;
+try {
+	sock_mod = require('socket');
+}
+catch (e) {
+	sock_mod = null;
+}
+
+let st = require('hysteria.state');
+
+const RUNDIR = '/var/run';
+const MGR_DIR = '/var/run/hysteria-mgr';
+const EVENT_SOCK = '/var/run/hysteria-mgr/events.sock';
+const HY_BIN = '/usr/bin/hysteria2-ppp';
+const PPPD_BIN = '/usr/sbin/pppd';
+const CHILD_ENV = { PATH: '/usr/sbin:/usr/bin:/sbin:/bin' };
+const CLIENT_GOGC = '20';
+const CLIENT_GOMEMLIMIT = '12MiB';
+
+let conn = null;
+let ubus_obj = null;
+let ev_sock = null;
+let ev_handle = null;
+let watchdog_timer = null;
+
+// Active interfaces keyed by UCI interface name.
+let ifaces = {};
+
+// Forward declarations (ucode does not hoist functions).
+let schedule_iface, run_dns_sd, start_member_dial, stop_member_slot,
+    stop_all_members, sweep_slot_pin, sync_connectivity_targets,
+    signal_connectivity, write_slot_yaml, check_draining_slots;
+
+// ---------------------------------------------------------------------------
+// Logging & small helpers
+
+function log(level, msg) {
+	warn(sprintf('hysteria-mgr: %s: %s\n', level, msg));
+}
+
+function log_info(msg) { log('info', msg); }
+function log_warn(msg) { log('warning', msg); }
+function log_err(msg)  { log('error', msg); }
+
+function valid_name(name) {
+	return type(name) == 'string' && name != '' && match(name, /^[A-Za-z0-9_]+$/);
+}
+
+function now_sec() {
+	let raw = fs.readfile('/proc/uptime', 64);
+	if (!raw)
+		return 0;
+	let m = match(raw, /^([0-9]+)/);
+	return m ? int(m[1], 10) : 0;
+}
+
+function exit_code(v) {
+	if (v == null)
+		return null;
+	let c = int(v);
+	if (c < 0)
+		return null;
+	if (c > 255)
+		return (c >> 8) & 255;
+	return c;
+}
+
+function pid_alive(pid) {
+	if (pid == null || int(pid) <= 0)
+		return false;
+	return fs.stat(sprintf('/proc/%d', int(pid))) ? true : false;
+}
+
+function kill_pid(pid, sig) {
+	if (pid == null || int(pid) <= 0)
+		return;
+	let s = sig || 'TERM';
+	uloop.process('/bin/kill', [ '-' + s, '' + int(pid) ], CHILD_ENV, function() {});
+}
+
+function mkdirp(path, mode) {
+	if (fs.stat(path))
+		return true;
+	fs.mkdir(path, mode || 0700);
+	return fs.stat(path) ? true : false;
+}
+
+function write_private_file(path, content) {
+	let tmp = path + '.tmp';
+	fs.unlink(tmp);
+	let f = fs.open(tmp, 'w', 0600);
+	if (!f)
+		return false;
+	f.write(content);
+	f.close();
+	fs.chmod(tmp, 0600);
+	if (!fs.rename(tmp, path)) {
+		fs.unlink(tmp);
+		return false;
+	}
+	return true;
+}
+
+function ppp_quote(s) {
+	let v = (s == null) ? '' : '' + s;
+	v = replace(v, /\\/g, '\\\\');
+	v = replace(v, /"/g, '\\"');
+	return '"' + v + '"';
+}
+
+function yaml_quote(s) {
+	let v = (s == null) ? '' : '' + s;
+	v = replace(v, /'/g, "''");
+	return "'" + v + "'";
+}
+
+function sh_quote(s) {
+	let v = (s == null) ? '' : '' + s;
+	v = replace(v, /'/g, "'\\''");
+	return "'" + v + "'";
+}
+
+function addr_host(srv) {
+	if (type(srv) != 'string' || srv == '')
+		return '';
+	let m = match(srv, /^\[([^\]]+)\]/);
+	if (m)
+		return m[1];
+	// Bare IPv6 (multiple colons without brackets)
+	let parts = split(srv, ':');
+	if (length(parts) > 2)
+		return srv;
+	if (length(parts) == 2)
+		return parts[0];
+	return srv;
+}
+
+function with_port(host, port) {
+	if (index(host, ':') >= 0)
+		return sprintf('[%s]:%s', host, port);
+	return sprintf('%s:%s', host, port);
+}
+
+function read_sys_int(path) {
+	let raw = fs.readfile(path, 64);
+	if (!raw)
+		return null;
+	raw = trim(raw);
+	if (!match(raw, /^[0-9]+$/))
+		return null;
+	return int(raw, 10);
+}
+
+function read_device_stats(ifname) {
+	if (!ifname || !fs.stat('/sys/class/net/' + ifname))
+		return { up: false };
+	let base = '/sys/class/net/' + ifname;
+	return {
+		up: true,
+		mtu: read_sys_int(base + '/mtu'),
+		rx_bytes: read_sys_int(base + '/statistics/rx_bytes'),
+		tx_bytes: read_sys_int(base + '/statistics/tx_bytes'),
+		rx_packets: read_sys_int(base + '/statistics/rx_packets'),
+		tx_packets: read_sys_int(base + '/statistics/tx_packets')
+	};
+}
+
+function read_kv_file(path) {
+	let raw = fs.readfile(path, 4096);
+	if (!raw)
+		return null;
+	let out = {};
+	for (let line in split(raw, '\n')) {
+		let eq = index(line, '=');
+		if (eq <= 0)
+			continue;
+		let k = substr(line, 0, eq);
+		let v = substr(line, eq + 1);
+		if (match(k, /^[a-z][a-z0-9_]*$/))
+			out[k] = v;
+	}
+	return out;
+}
+
+// Reads dial-gate wait/hold state written by hysteria2-ppp-dialgatelib.
+function read_gate_info(name, now) {
+	let wfile = sprintf('%s/hysteria-%s.dialwait', RUNDIR, name);
+	let w = read_kv_file(wfile);
+	if (w && w.pid && pid_alive(int(w.pid, 10))) {
+		let obj = { held: false };
+		if (!w.uplink || w.uplink == '')
+			obj.follows = 'any';
+		else if (valid_name(w.uplink)) {
+			obj.follows = 'uplink';
+			obj.uplink = w.uplink;
+		}
+		if (w.state && match(w.state, /^[a-z]+$/))
+			obj.verdict = w.state;
+		if (w.since && match(w.since, /^[0-9]+$/)) {
+			let s = int(w.since, 10);
+			if (now >= s)
+				obj.for = now - s;
+		}
+		return { mode: 'waiting', obj: obj };
+	}
+
+	let hfile = sprintf('%s/hysteria-%s.dialgate', RUNDIR, name);
+	if (fs.stat(hfile)) {
+		let h = read_kv_file(hfile) || {};
+		let obj = { held: true };
+		if (exists(h, 'uplink')) {
+			if (h.uplink == '')
+				obj.follows = 'any';
+			else if (valid_name(h.uplink)) {
+				obj.follows = 'uplink';
+				obj.uplink = h.uplink;
+			}
+		}
+		if (h.at && match(h.at, /^[0-9]+$/)) {
+			let s = int(h.at, 10);
+			if (now >= s)
+				obj.for = now - s;
+		}
+		return { mode: 'held', obj: obj };
+	}
+
+	return null;
+}
+
+function list_gate_names() {
+	let out = {};
+	let entries = fs.lsdir(RUNDIR);
+	if (type(entries) != 'array')
+		return out;
+	for (let f in entries) {
+		let m = match(f, /^hysteria-([A-Za-z0-9_]+)\.(dialwait|dialgate)$/);
+		if (m)
+			out[m[1]] = true;
+	}
+	return out;
+}
+
+// ---------------------------------------------------------------------------
+// Per-slot YAML generation (from interface template written by hysteria.sh)
+
+write_slot_yaml = function(iface, slot) {
+	if (slot.yaml && fs.stat(slot.yaml))
+		return true;
+
+	let tpl_path = iface.template_yaml || sprintf('%s/hysteria-%s.template.yaml', RUNDIR, iface.interface);
+	let tpl = fs.readfile(tpl_path, 32768);
+	if (!tpl)
+		return false;
+
+	let dst = sprintf('%s/hysteria-%s-%d.yaml', RUNDIR, iface.interface, slot.slot);
+	let tr = slot.transport || '';
+	let addr = slot.server;
+	let origin = slot.origin || '';
+	let explicit_sni = iface.explicit_sni ? true : false;
+	let ft_sni = iface.faketcp_sni || '';
+	let ft_secret = iface.faketcp_secret || '';
+	let strip_hop = (tr == 'faketcp' && iface.faketcp_port && iface.faketcp_port != '');
+
+	let has_tls = (index(tpl, '\ntls:\n') >= 0 || index(tpl, 'tls:\n') == 0);
+	let has_transport = (index(tpl, '\ntransport:\n') >= 0);
+
+	let lines = split(tpl, '\n');
+	let out = [];
+	let first = true;
+	let in_transport = false;
+	let skip_block = false;
+
+	for (let line in lines) {
+		if (first) {
+			first = false;
+			push(out, 'server: ' + yaml_quote(addr));
+			if (!explicit_sni && origin != '' && !has_tls) {
+				push(out, 'tls:');
+				push(out, '  sni: ' + yaml_quote(origin));
+			}
+			continue;
+		}
+		if (tr == 'faketcp') {
+			if (line == 'transport:') {
+				in_transport = true;
+				skip_block = false;
+				push(out, 'transport:');
+				push(out, '  type: faketcp');
+				continue;
+			}
+			if (in_transport) {
+				if (substr(line, 0, 1) == ' ' || substr(line, 0, 1) == '\t') {
+					if (index(line, '  type:') == 0)
+						continue;
+					if (index(line, '  udp:') == 0) {
+						if (strip_hop) {
+							skip_block = true;
+							continue;
+						}
+						skip_block = false;
+						push(out, line);
+						continue;
+					}
+					if (index(line, '  faketcp:') == 0) {
+						skip_block = true;
+						continue;
+					}
+					if (index(line, '    ') == 0) {
+						if (skip_block)
+							continue;
+						push(out, line);
+						continue;
+					}
+					skip_block = false;
+					push(out, line);
+					continue;
+				}
+				else {
+					in_transport = false;
+					skip_block = false;
+					if (ft_sni != '' || ft_secret != '') {
+						push(out, '  faketcp:');
+						if (ft_sni != '')
+							push(out, '    sni: ' + yaml_quote(ft_sni));
+						if (ft_secret != '')
+							push(out, '    secret: ' + yaml_quote(ft_secret));
+					}
+				}
+			}
+		}
+		if (index(line, '# origin: ') == 0 || index(line, '# transport: ') == 0)
+			continue;
+		if (line == '' && length(out) > 0 && out[length(out) - 1] == '')
+			continue;
+		push(out, line);
+		if (line == 'tls:' && !explicit_sni && origin != '')
+			push(out, '  sni: ' + yaml_quote(origin));
+	}
+
+	if (tr == 'faketcp') {
+		if (in_transport) {
+			if (ft_sni != '' || ft_secret != '') {
+				push(out, '  faketcp:');
+				if (ft_sni != '')
+					push(out, '    sni: ' + yaml_quote(ft_sni));
+				if (ft_secret != '')
+					push(out, '    secret: ' + yaml_quote(ft_secret));
+			}
+		}
+		else if (!has_transport) {
+			push(out, 'transport:');
+			push(out, '  type: faketcp');
+			if (ft_sni != '' || ft_secret != '') {
+				push(out, '  faketcp:');
+				if (ft_sni != '')
+					push(out, '    sni: ' + yaml_quote(ft_sni));
+				if (ft_secret != '')
+					push(out, '    secret: ' + yaml_quote(ft_secret));
+			}
+		}
+	}
+
+	if (origin != '')
+		push(out, '# origin: ' + origin);
+	if (tr != '')
+		push(out, '# transport: ' + tr);
+
+	if (!write_private_file(dst, join('\n', out) + '\n'))
+		return false;
+
+	slot.yaml = dst;
+	return true;
+};
+
+// ---------------------------------------------------------------------------
+// Route pin sweep & connectivityd integration
+
+sweep_slot_pin = function(iface, slot_idx) {
+	let cmd = sprintf('. /usr/libexec/hysteria2-ppp-common && hysteria_pins_sweep %s %s',
+		sh_quote(iface.interface), slot_idx != null ? sh_quote('' + slot_idx) : '');
+	uloop.process('/bin/sh', [ '-c', cmd ], CHILD_ENV, function() {});
+};
+
+signal_connectivity = function(event, reason) {
+	if (!conn)
+		return;
+	try {
+		let args = { source: 'hysteria', event: event || 'link_down' };
+		if (reason)
+			args.reason = reason;
+		conn.call('connectivity', 'signal', args);
+	}
+	catch (e) {
+	}
+};
+
+sync_connectivity_targets = function(iface) {
+	if (!conn || !iface)
+		return;
+	let seen = {};
+	let targets = [];
+	for (let s in iface.slots) {
+		if (s.draining || !s.server)
+			continue;
+		let host = addr_host(s.server);
+		if (!host || seen[host])
+			continue;
+		seen[host] = true;
+		let fam = (index(host, ':') >= 0) ? '6' : (match(host, /^[0-9.]+$/) ? '4' : 'any');
+		let tid = substr('lac-' + replace(host, /[^A-Za-z0-9_.-]/g, '_'), 0, 32);
+		push(targets, {
+			id: tid,
+			label: 'LAC ' + host,
+			probes: [ { method: 'ping', host: host, family: fam, periodic: false } ]
+		});
+	}
+	try {
+		conn.call('connectivity', 'targets_set', {
+			group: 'hysteria:' + iface.interface,
+			targets: targets
+		});
+	}
+	catch (e) {
+	}
+};
+
+function clear_connectivity_targets(name) {
+	if (!conn)
+		return;
+	try {
+		conn.call('connectivity', 'targets_remove', { group: 'hysteria:' + name });
+	}
+	catch (e) {
+	}
+}
+
+// ---------------------------------------------------------------------------
+// DNS Service Discovery (single-flight, triggered on link drop & end-of-pass)
+
+function expand_resolved_lines(iface, raw) {
+	let entries = [];
+	let mode = iface.transport_mode || 'udp';
+	let ft_port = iface.faketcp_port || '';
+	let mp_off = !iface.multilink;
+
+	for (let line in split(raw, '\n')) {
+		line = trim(line);
+		if (line == '')
+			continue;
+		let parts = split(line, '\t');
+		let addr = parts[0] || '';
+		let origin = parts[1] || '';
+		if (addr == '')
+			continue;
+
+		if (mode == 'udp') {
+			push(entries, { server: addr, origin: origin, transport: 'udp' });
+		}
+		else if (mode == 'faketcp') {
+			let fa = (ft_port != '') ? with_port(addr_host(addr), ft_port) : addr;
+			push(entries, { server: fa, origin: origin, transport: 'faketcp' });
+		}
+		else {
+			push(entries, { server: addr, origin: origin, transport: 'udp' });
+			if (!mp_off) {
+				let fa = (ft_port != '') ? with_port(addr_host(addr), ft_port) : addr;
+				push(entries, { server: fa, origin: origin, transport: 'faketcp' });
+			}
+		}
+
+		if (mp_off || length(entries) >= st.MAX_LINKS)
+			break;
+	}
+	return entries;
+}
+
+run_dns_sd = function(iface, reason, done_cb) {
+	if (!iface || !iface.dns_discovery || !iface.disc_entries || !length(iface.disc_entries)) {
+		if (done_cb)
+			done_cb(false);
+		return;
+	}
+
+	if (iface.dns_inflight) {
+		iface.dns_pending = true;
+		return;
+	}
+
+	let tpl = iface.template_yaml || sprintf('%s/hysteria-%s.template.yaml', RUNDIR, iface.interface);
+	if (!fs.stat(tpl)) {
+		if (done_cb)
+			done_cb(false);
+		return;
+	}
+
+	iface.dns_inflight = true;
+	iface.dns_pending = false;
+
+	let out_file = sprintf('%s/%s-dns-%d.out', MGR_DIR, iface.interface, now_sec());
+	fs.unlink(out_file);
+
+	let args = [ '-c', tpl, 'resolve-servers', '--max', '' + st.MAX_LINKS ];
+
+	// OPSEC: when the tunnel is up, query DNS strictly inside the tunnel with
+	// NO active WAN QUIC/TCP probing (--probe omitted -> zero WAN probe packets).
+	// Only probe over WAN when zero links are established (full-pass recovery).
+	let dev_up = iface.device && fs.stat('/sys/class/net/' + iface.device);
+	let in_tunnel = (dev_up && st.count_established(iface) > 0);
+	if (in_tunnel) {
+		push(args, '--dns-bind-interface', iface.device);
+		let tundns_raw = fs.readfile(sprintf('%s/hysteria-%s.tundns', RUNDIR, iface.interface), 512);
+		if (tundns_raw) {
+			let servers = [];
+			for (let l in split(tundns_raw, '\n')) {
+				l = trim(l);
+				if (l != '')
+					push(servers, l);
+			}
+			if (length(servers) > 0)
+				push(args, '--tunnel-dns', join(',', servers));
+		}
+	}
+	else {
+		push(args, '--probe');
+		if (iface.transport_mode && iface.transport_mode != 'udp')
+			push(args, '--tcp-probe', '' + (iface.tcp_probe_port || iface.faketcp_port || '443'));
+	}
+
+	if (iface.dns_server)
+		push(args, '--dns-server', iface.dns_server);
+	if (iface.port_hop_range)
+		push(args, '--port-hop', iface.port_hop_range);
+	push(args, '--');
+	for (let e in iface.disc_entries)
+		push(args, e);
+
+	let sh_args = [ '-c', 'exec "$1" "$@" > "$HY_DNS_OUT" 2>/dev/null', 'hysteria-dns', HY_BIN ];
+	for (let a in args)
+		push(sh_args, a);
+
+	let env = { PATH: CHILD_ENV.PATH, HY_DNS_OUT: out_file };
+	let ifname_key = iface.interface;
+
+	log_info(sprintf('%s: running DNS SD (%s)', ifname_key, reason || 'refresh'));
+
+	let proc = uloop.process('/bin/sh', sh_args, env, function(code) {
+		let cur = ifaces[ifname_key];
+		let raw = fs.readfile(out_file, 16384);
+		fs.unlink(out_file);
+
+		if (!cur)
+			return;
+
+		cur.dns_inflight = false;
+		let ec = exit_code(code);
+		let updated = false;
+
+		if (ec == 0 && raw && trim(raw) != '') {
+			let entries = expand_resolved_lines(cur, raw);
+			if (length(entries) > 0) {
+				let res = st.merge_server_list(cur, entries, now_sec());
+				for (let s in cur.slots) {
+					if (!s.draining)
+						write_slot_yaml(cur, s);
+				}
+				sync_connectivity_targets(cur);
+				updated = true;
+				log_info(sprintf('%s: DNS SD repopulated %d slots (+%d added, %d removed, %d draining)',
+					ifname_key, length(cur.slots), length(res.added), length(res.removed), length(res.draining)));
+			}
+		}
+		else {
+			log_warn(sprintf('%s: DNS SD failed (exit %s); keeping existing %d slots',
+				ifname_key, ec == null ? '?' : '' + ec, length(cur.slots)));
+		}
+
+		if (done_cb)
+			done_cb(updated);
+
+		if (cur.dns_pending) {
+			cur.dns_pending = false;
+			run_dns_sd(cur, 'coalesced', function() { schedule_iface(cur); });
+			return;
+		}
+
+		schedule_iface(cur);
+	});
+
+	if (!proc) {
+		iface.dns_inflight = false;
+		fs.unlink(out_file);
+		if (done_cb)
+			done_cb(false);
+	}
+};
+
+// ---------------------------------------------------------------------------
+// Member pppd supervision
+
+function build_member_pppd_opts(iface, slot, attempt_id, optsfile, pppdlog, errfile) {
+	let lines = [];
+	if (iface.pppd_options)
+		push(lines, iface.pppd_options);
+
+	push(lines, 'nodetach');
+	push(lines, 'noauth');
+	push(lines, 'multilink');
+	push(lines, 'bundle ' + ppp_quote(iface.bundle));
+	push(lines, 'endpoint ' + ppp_quote(iface.endpoint));
+	push(lines, sprintf('mru %d', iface.link_mru || 1390));
+	push(lines, sprintf('mrru %d', iface.link_mru || 1390));
+	push(lines, sprintf('mtu %d', iface.mtu || 1384));
+
+	if (iface.lcp_failure > 0) {
+		push(lines, sprintf('lcp-echo-interval %d', iface.lcp_interval || 5));
+		push(lines, sprintf('lcp-echo-failure %d', iface.lcp_failure));
+	}
+
+	push(lines, 'noip');
+	push(lines, 'noipv6');
+	push(lines, 'noccp');
+	push(lines, 'nodefaultroute');
+	push(lines, 'maxfail 1');
+	push(lines, 'ifname ' + ppp_quote(iface.device));
+	push(lines, 'linkname ' + ppp_quote(sprintf('hy-%s-%d', iface.interface, slot.slot)));
+	push(lines, 'user ' + ppp_quote(iface.username || ''));
+	push(lines, 'password ' + ppp_quote(iface.password || ''));
+	push(lines, 'logfile ' + ppp_quote(pppdlog));
+
+	let pin_env = '';
+	if (iface.route_pin)
+		pin_env = sprintf('HYSTERIA_PPP_ROUTE=%s ', sprintf('%s/hysteria-%s-%d.pins', RUNDIR, iface.interface, slot.slot));
+
+	let pty_cmd = sprintf(
+		'GOGC=%s GOMEMLIMIT=%s GOMAXPROCS=1 HYSTERIA_PPP_EVENTS=%s HYSTERIA_PPP_IFACE=%s HYSTERIA_PPP_SLOT_KEY=%s HYSTERIA_PPP_ATTEMPT=%d %s%s client -c %s 2>>%s',
+		CLIENT_GOGC,
+		CLIENT_GOMEMLIMIT,
+		EVENT_SOCK,
+		sh_quote(iface.interface),
+		sh_quote(slot.key),
+		attempt_id,
+		pin_env,
+		HY_BIN,
+		sh_quote(slot.yaml),
+		sh_quote(errfile)
+	);
+	push(lines, 'pty ' + ppp_quote(pty_cmd));
+
+	return write_private_file(optsfile, join('\n', lines) + '\n');
+}
+
+function scan_member_pppdlog(iface, slot, now) {
+	if (!slot.pppdlog)
+		return false;
+	let raw = fs.readfile(slot.pppdlog, 32768);
+	if (!raw)
+		return false;
+	let joined = false;
+	for (let line in split(raw, '\n')) {
+		let r = st.on_member_pppd_line(iface, slot, line, now);
+		if (r.joined)
+			joined = true;
+	}
+	return joined;
+}
+
+stop_member_slot = function(iface, slot) {
+	if (!slot)
+		return;
+	if (slot.join_timer) {
+		slot.join_timer.cancel();
+		slot.join_timer = null;
+	}
+	if (slot.pid && pid_alive(slot.pid))
+		kill_pid(slot.pid, 'TERM');
+};
+
+stop_all_members = function(iface) {
+	if (!iface)
+		return;
+	for (let s in iface.slots) {
+		if (s.role == 'member' && s.pid)
+			stop_member_slot(iface, s);
+	}
+};
+
+check_draining_slots = function(iface) {
+	let target = st.active_limit(iface);
+	let healthy = 0;
+	for (let s in iface.slots) {
+		if (!s.draining && (s.state == st.ST_CARRYING || s.state == st.ST_CONNECTED))
+			healthy++;
+	}
+	if (healthy < target)
+		return;
+	for (let s in iface.slots) {
+		if (s.draining && s.pid) {
+			log_info(sprintf('%s: capacity met (%d/%d), retiring draining slot %s',
+				iface.interface, healthy, target, s.key));
+			if (s.role == 'member')
+				stop_member_slot(iface, s);
+			else if (s.client_pid && pid_alive(s.client_pid))
+				kill_pid(s.client_pid, 'TERM');
+		}
+	}
+};
+
+start_member_dial = function(iface, slot) {
+	if (!write_slot_yaml(iface, slot)) {
+		log_err(sprintf('%s: cannot write YAML for slot %d (%s)', iface.interface, slot.slot, slot.key));
+		st.on_attempt_end(iface, slot, null, false, now_sec());
+		schedule_iface(iface);
+		return;
+	}
+
+	let now = now_sec();
+	let attempt_id = st.on_dial_start(iface, slot, 'member', null, now);
+
+	let stem = sprintf('%s/%s-m%d', MGR_DIR, iface.interface, attempt_id);
+	let optsfile = stem + '.pppd';
+	let pppdlog = stem + '.pppd.log';
+	let errfile = stem + '.err';
+
+	write_private_file(pppdlog, '');
+	write_private_file(errfile, '');
+
+	if (!build_member_pppd_opts(iface, slot, attempt_id, optsfile, pppdlog, errfile)) {
+		fs.unlink(pppdlog);
+		fs.unlink(errfile);
+		st.on_attempt_end(iface, slot, null, false, now_sec());
+		schedule_iface(iface);
+		return;
+	}
+
+	slot.optsfile = optsfile;
+	slot.pppdlog = pppdlog;
+
+	let ifname_key = iface.interface;
+	let slot_key = slot.key;
+
+	log_info(sprintf('%s: dialing member slot %d (%s) attempt %d',
+		ifname_key, slot.slot, slot_key, attempt_id));
+
+	let proc = uloop.process(PPPD_BIN, [ 'file', optsfile ], CHILD_ENV, function(code) {
+		let cur = ifaces[ifname_key];
+		let ec = exit_code(code);
+
+		if (cur) {
+			let s = st.find_slot_by_key(cur, slot_key);
+			if (s && s.attempt_id == attempt_id) {
+				if (s.join_timer) {
+					s.join_timer.cancel();
+					s.join_timer = null;
+				}
+				scan_member_pppdlog(cur, s, now_sec());
+				s.proc = null;
+				s.optsfile = null;
+				s.pppdlog = null;
+
+				let user_stop = cur.stopping ? true : false;
+				let res = st.on_attempt_end(cur, s, ec, user_stop, now_sec());
+				sweep_slot_pin(cur, s.slot);
+
+				if (!user_stop && !res.drained) {
+					log_warn(sprintf('%s: member slot %d (%s) ended -> %s (%s)',
+						ifname_key, s.slot, slot_key, res.state || 'failed',
+						res.error ? res.error.code : 'LINK_DOWN'));
+					if (res.was_established)
+						signal_connectivity('link_down', res.error ? res.error.code : 'LINK_DOWN');
+				}
+
+				fs.unlink(optsfile);
+				fs.unlink(pppdlog);
+				fs.unlink(errfile);
+
+				if (!user_stop) {
+					if (res.need_dns_sd) {
+						run_dns_sd(cur, 'link_drop', function() { schedule_iface(cur); });
+					}
+					else {
+						schedule_iface(cur);
+					}
+				}
+				return;
+			}
+		}
+
+		fs.unlink(optsfile);
+		fs.unlink(pppdlog);
+		fs.unlink(errfile);
+	});
+
+	if (!proc) {
+		fs.unlink(optsfile);
+		fs.unlink(pppdlog);
+		fs.unlink(errfile);
+		st.on_attempt_end(iface, slot, 9, false, now_sec());
+		schedule_iface(iface);
+		return;
+	}
+
+	slot.proc = proc;
+	slot.pid = (type(proc.pid) == 'function') ? proc.pid() : null;
+
+	// Poll pppdlog briefly (500ms) until join verdict settles, then stop timer.
+	let poll_join;
+	poll_join = function() {
+		let cur = ifaces[ifname_key];
+		if (!cur)
+			return;
+		let s = st.find_slot_by_key(cur, slot_key);
+		if (!s || s.attempt_id != attempt_id)
+			return;
+		if (s.state != st.ST_CONNECTING && s.state != st.ST_CONNECTED) {
+			s.join_timer = null;
+			return;
+		}
+		let joined = scan_member_pppdlog(cur, s, now_sec());
+		if (joined) {
+			s.join_timer = null;
+			log_info(sprintf('%s: member slot %d (%s) joined bundle', ifname_key, s.slot, slot_key));
+			check_draining_slots(cur);
+			schedule_iface(cur);
+			return;
+		}
+		if (s.pppd_join == 'refused') {
+			s.join_timer = null;
+			return;
+		}
+		s.join_timer = uloop.timer(500, poll_join);
+	};
+	slot.join_timer = uloop.timer(500, poll_join);
+};
+
+// ---------------------------------------------------------------------------
+// Deterministic top-down sequential scheduler
+
+schedule_iface = function(iface) {
+	if (!iface || iface.stopping)
+		return;
+
+	// Member dialing only runs once the bundle has formed.
+	if (!iface.multilink || !iface.bundle_formed || !iface.device_up)
+		return;
+
+	if (iface.dns_inflight)
+		return;
+
+	let dec = st.next_dial_decision(iface);
+	if (dec.action == 'dial') {
+		start_member_dial(iface, dec.slot);
+		return;
+	}
+
+	if (dec.action == 'satisfied') {
+		check_draining_slots(iface);
+		return;
+	}
+
+	if (dec.action == 'wait_inflight')
+		return;
+
+	if (dec.action == 'pass_exhausted') {
+		let now = now_sec();
+		if (iface.pass_timer)
+			return;
+
+		let delay = (st.count_established(iface) > 0)
+			? st.PASS_COOLDOWN_DEGRADED_SEC
+			: st.PASS_COOLDOWN_DOWN_SEC;
+		iface.pass_cooldown_until = now + delay;
+
+		let ifname_key = iface.interface;
+		log_info(sprintf('%s: pass %d exhausted (%d/%d carrying); next pass + DNS SD in %ds',
+			ifname_key, iface.pass_number, st.count_carrying(iface), st.active_limit(iface), delay));
+
+		iface.pass_timer = uloop.timer(delay * 1000, function() {
+			let cur = ifaces[ifname_key];
+			if (!cur)
+				return;
+			cur.pass_timer = null;
+			if (cur.stopping || !cur.bundle_formed)
+				return;
+
+			if (cur.dns_discovery) {
+				run_dns_sd(cur, 'end_of_pass', function() {
+					st.begin_next_pass(cur, now_sec());
+					schedule_iface(cur);
+				});
+			}
+			else {
+				st.begin_next_pass(cur, now_sec());
+				schedule_iface(cur);
+			}
+		});
+	}
+};
+
+// ---------------------------------------------------------------------------
+// Event socket listener (Go client JSON datagrams)
+
+function handle_event_packet(raw) {
+	if (type(raw) != 'string' || raw == '')
+		return;
+	let ev = null;
+	try {
+		ev = json(raw);
+	}
+	catch (e) {
+		return;
+	}
+	if (type(ev) != 'object' || !ev.interface)
+		return;
+
+	let iface = ifaces[ev.interface];
+	if (!iface)
+		return;
+
+	let res = st.on_client_event(iface, ev, now_sec());
+	if (!res.matched)
+		return;
+
+	// If a single-link session just came up, clear any cooldown.
+	if (res.session_up && !iface.multilink)
+		iface.device_up = (iface.device && fs.stat('/sys/class/net/' + iface.device)) ? true : iface.device_up;
+}
+
+function setup_event_socket() {
+	if (!sock_mod || type(uloop.handle) != 'function') {
+		log_err('ucode-mod-socket or uloop.handle unavailable; client events disabled');
+		return false;
+	}
+	fs.unlink(EVENT_SOCK);
+
+	let s = sock_mod.create(sock_mod.AF_UNIX, sock_mod.SOCK_DGRAM | sock_mod.SOCK_NONBLOCK, 0);
+	if (!s) {
+		log_err('cannot create AF_UNIX SOCK_DGRAM event socket');
+		return false;
+	}
+	let bound = false;
+	try {
+		bound = s.bind(EVENT_SOCK) ? true : false;
+	}
+	catch (e) {
+		bound = false;
+	}
+	if (!bound) {
+		try {
+			bound = s.bind({ path: EVENT_SOCK }) ? true : false;
+		}
+		catch (e) {
+			bound = false;
+		}
+	}
+	if (!bound) {
+		log_err('cannot bind ' + EVENT_SOCK);
+		s.close();
+		return false;
+	}
+	fs.chmod(EVENT_SOCK, 0600);
+	ev_sock = s;
+
+	ev_handle = uloop.handle(s, function() {
+		for (let i = 0; i < 64; i++) {
+			let pkt = s.recv(16384);
+			if (pkt == null || pkt == '')
+				break;
+			handle_event_packet(pkt);
+		}
+	}, uloop.ULOOP_READ);
+
+	return true;
+}
+
+// ---------------------------------------------------------------------------
+// Watchdog: holder liveness & bundle netdev guard (every 2s)
+
+function watchdog_tick() {
+	let now = now_sec();
+	for (let name, iface in ifaces) {
+		if (iface.stopping)
+			continue;
+
+		// Detect bundle netdev disappearance (holder pppd killed without ip-down).
+		if (iface.bundle_formed && iface.device && !fs.stat('/sys/class/net/' + iface.device)) {
+			log_warn(sprintf('%s: bundle device %s disappeared; stopping members', name, iface.device));
+			st.on_bundle_down(iface, now);
+			stop_all_members(iface);
+			continue;
+		}
+
+		// Detect holder client exit while holder pppd stays alive holding bundle
+		// (when sibling member links keep the bundle up).
+		let holder = st.find_holder_slot(iface);
+		if (holder && iface.bundle_formed) {
+			let watch_pid = holder.client_pid || holder.pid;
+			if (watch_pid && !pid_alive(watch_pid)) {
+				let res = st.on_attempt_end(iface, holder, null, false, now);
+				sweep_slot_pin(iface, holder.slot);
+				log_warn(sprintf('%s: holder slot %d (%s) transport lost while bundle up -> %s (%s)',
+					name, holder.slot, holder.key, res.state || 'failed',
+					res.error ? res.error.code : 'LINK_DOWN'));
+				if (res.was_established)
+					signal_connectivity('link_down', res.error ? res.error.code : 'LINK_DOWN');
+				if (res.need_dns_sd) {
+					run_dns_sd(iface, 'holder_link_drop', function() { schedule_iface(iface); });
+				}
+				else {
+					schedule_iface(iface);
+				}
+			}
+		}
+	}
+	watchdog_timer = uloop.timer(2000, watchdog_tick);
+}
+
+// ---------------------------------------------------------------------------
+// ubus RPC methods (object "hysteria.mgr")
+
+function method_interfaces(req) {
+	let seen = {};
+	for (let name in ifaces)
+		seen[name] = true;
+	let gated = list_gate_names();
+	for (let name in gated)
+		seen[name] = true;
+
+	let list = sort(keys(seen));
+	return { schema: st.SCHEMA, interfaces: list };
+}
+
+function build_one_status(name, now) {
+	let gate_info = read_gate_info(name, now);
+	let iface = ifaces[name];
+	if (iface) {
+		let dstats = read_device_stats(iface.device);
+		return st.render_interface(iface, now, dstats, gate_info);
+	}
+	if (gate_info) {
+		return {
+			schema: st.SCHEMA,
+			interface: name,
+			up: false,
+			state: gate_info.mode,
+			gate: gate_info.obj
+		};
+	}
+	return { schema: st.SCHEMA, interface: name, state: 'unknown' };
+}
+
+function method_status(req) {
+	let a = req.args || {};
+	let now = now_sec();
+
+	if (a.interface != null && a.interface != '') {
+		if (!valid_name(a.interface))
+			return {};
+		return build_one_status(a.interface, now);
+	}
+
+	let seen = {};
+	for (let name in ifaces)
+		seen[name] = true;
+	let gated = list_gate_names();
+	for (let name in gated)
+		seen[name] = true;
+
+	let out = [];
+	for (let name in sort(keys(seen)))
+		push(out, build_one_status(name, now));
+
+	return { schema: st.SCHEMA, interfaces: out };
+}
+
+// Called by proto_hysteria_setup on every bring-up.
+// Preserves existing slot failure history across netifd redial retries when
+// config_digest matches, so top-down holder dialing advances cleanly from
+// slot 1 -> 2 -> 3 -> 4 without repeating failed slots.
+function method_iface_setup(req) {
+	let a = req.args || {};
+	let name = a.interface;
+	if (!valid_name(name))
+		return { ok: false, error: 'invalid interface name' };
+
+	// OPSEC: read credentials/config from mode-0600 file inside 0700 MGR_DIR
+	// instead of receiving secrets via ubus command-line argv, and unlink
+	// immediately after loading into memory.
+	let setup_file = sprintf('%s/%s.setup.json', MGR_DIR, name);
+	let raw_setup = fs.readfile(setup_file, 65536);
+	if (raw_setup) {
+		fs.unlink(setup_file);
+		try {
+			let parsed = json(raw_setup);
+			if (type(parsed) == 'object')
+				a = parsed;
+		}
+		catch (e) {
+			log_err(sprintf('%s: malformed setup file: %s', name, e));
+			return { ok: false, error: 'malformed setup file' };
+		}
+	}
+
+	let now = now_sec();
+	let existing = ifaces[name];
+	let preserve = (existing && !existing.user_stopped && existing.config_digest == (a.config_digest || ''));
+
+	if (existing) {
+		if (existing.pass_timer) {
+			existing.pass_timer.cancel();
+			existing.pass_timer = null;
+		}
+		stop_all_members(existing);
+	}
+
+	let iface;
+	if (preserve) {
+		iface = existing;
+		iface.stopping = false;
+		iface.device = a.device || iface.device;
+		iface.multilink = a.multilink ? true : false;
+		iface.max_links = int(a.max_links || iface.max_links || 1);
+		iface.servers_ignored = int(a.servers_ignored || 0);
+		iface.bundle = a.bundle || iface.bundle;
+		iface.endpoint = a.endpoint || iface.endpoint;
+		if (a.mtu != null) iface.mtu = int(a.mtu);
+		if (a.link_mru != null) iface.link_mru = int(a.link_mru);
+		if (a.mtu_configured != null) iface.mtu_configured = int(a.mtu_configured);
+		if (a.mtu_slot != null) iface.mtu_slot = int(a.mtu_slot);
+		if (a.mtu_server != null) iface.mtu_server = a.mtu_server;
+		if (a.ipv6 != null) iface.ipv6 = a.ipv6;
+		if (a.ipv6_cause != null) iface.ipv6_cause = a.ipv6_cause;
+		if (a.ipv6_need != null) iface.ipv6_need = int(a.ipv6_need);
+		if (a.route_pin != null) iface.route_pin = a.route_pin ? true : false;
+		iface.dns_discovery = a.dns_discovery ? true : false;
+		if (a.servers && type(a.servers) == 'array' && length(a.servers) > 0) {
+			st.merge_server_list(iface, a.servers, now);
+			iface.need_dns_sd = false;
+		}
+	}
+	else {
+		iface = st.new_interface(name, a, now);
+	}
+
+	// Runtime credentials & discovery metadata (kept in memory, never in status output).
+	iface.username = a.username || '';
+	iface.password = a.password || '';
+	iface.lcp_interval = int(a.lcp_interval || 5);
+	iface.lcp_failure = int(a.lcp_failure || 0);
+	iface.pppd_options = a.pppd_options || '';
+	iface.template_yaml = a.template_yaml || '';
+	iface.dns_server = a.dns_server || '';
+	iface.port_hop_range = a.port_hop_range || '';
+	iface.explicit_sni = a.explicit_sni ? true : false;
+	iface.transport_mode = a.transport_mode || 'udp';
+	iface.faketcp_port = a.faketcp_port || '';
+	iface.tcp_probe_port = a.tcp_probe_port || '';
+	iface.faketcp_sni = a.faketcp_sni || '';
+	iface.faketcp_secret = a.faketcp_secret || '';
+	iface.disc_entries = (type(a.disc_entries) == 'array') ? a.disc_entries : [];
+	iface.user_stopped = false;
+	iface.stopping = false;
+	iface.bundle_formed = false;
+	iface.device_up = false;
+
+	ifaces[name] = iface;
+	sync_connectivity_targets(iface);
+
+	return {
+		ok: true,
+		interface: name,
+		slots: length(iface.slots),
+		pass: iface.pass_number
+	};
+}
+
+// Called by hysteria-ppp-dial to atomically claim the next deterministic slot
+// for the netifd-owned holder pppd.
+function method_holder_claim(req) {
+	let a = req.args || {};
+	let name = a.interface;
+	let pid = int(a.pid || 0);
+	if (!valid_name(name) || !ifaces[name])
+		return { ok: false, error: 'unknown interface' };
+
+	let iface = ifaces[name];
+	let now = now_sec();
+
+	// If a previous holder record is somehow still marked active with a dead pid,
+	// finalize it as failed first so it cannot block top-down selection.
+	let prev = st.find_holder_slot(iface);
+	if (prev && (!prev.pid || !pid_alive(prev.pid)))
+		st.on_attempt_end(iface, prev, null, false, now);
+
+	let dec = st.next_dial_decision(iface);
+	if (dec.action == 'pass_exhausted') {
+		if (dec.fail_open_slot) {
+			iface.fail_open_key = dec.fail_open_slot.key;
+			log_warn(sprintf('%s: all slots failed in pass %d; bringing up least-bad %s fail-open',
+				name, iface.pass_number, dec.fail_open_slot.key));
+			dec = { action: 'dial', slot: dec.fail_open_slot, fail_open: true };
+		}
+		else {
+			let reset = st.begin_next_pass(iface, now);
+			if (reset == 0)
+				return { ok: false, error: 'all slots permanently blocked' };
+			dec = st.next_dial_decision(iface);
+		}
+	}
+
+	if (dec.action != 'dial' || !dec.slot)
+		return { ok: false, error: 'no eligible slot (' + dec.action + ')' };
+
+	let slot = dec.slot;
+	if (!write_slot_yaml(iface, slot))
+		return { ok: false, error: 'cannot prepare slot yaml' };
+
+	let attempt_id = st.on_dial_start(iface, slot, 'holder', pid > 0 ? pid : null, now);
+	log_info(sprintf('%s: holder claimed slot %d (%s) attempt %d%s',
+		name, slot.slot, slot.key, attempt_id, dec.fail_open ? ' [fail-open]' : ''));
+
+	return {
+		ok: true,
+		slot: slot.slot,
+		key: slot.key,
+		server: slot.server,
+		yaml: slot.yaml,
+		attempt_id: attempt_id,
+		event_sock: EVENT_SOCK,
+		fail_open: dec.fail_open ? true : false,
+		route_pin: iface.route_pin ? true : false
+	};
+}
+
+// Called by hysteria-ppp-up when holder pppd comes up.
+function method_bundle_up(req) {
+	let a = req.args || {};
+	let name = a.interface;
+	if (!valid_name(name) || !ifaces[name])
+		return { ok: false, error: 'unknown interface' };
+
+	let iface = ifaces[name];
+	let now = now_sec();
+	let dstats = read_device_stats(a.device || iface.device);
+	let res = st.on_bundle_up(iface, {
+		device: a.device || iface.device,
+		bundle: a.bundle || '',
+		device_mtu: dstats.mtu
+	}, now);
+
+	log_info(sprintf('%s: holder up on %s (bundle_formed=%s)',
+		name, iface.device, res.bundle_formed ? 'true' : 'false'));
+
+	// Kick off sequential top-down member dialing if bundle formed.
+	schedule_iface(iface);
+	return { ok: true, bundle_formed: res.bundle_formed };
+}
+
+// Called by hysteria-ppp-down when bundle tears down cleanly.
+function method_bundle_down(req) {
+	let a = req.args || {};
+	let name = a.interface;
+	if (!valid_name(name) || !ifaces[name])
+		return { ok: false };
+
+	let iface = ifaces[name];
+	st.on_bundle_down(iface, now_sec());
+	stop_all_members(iface);
+	return { ok: true };
+}
+
+// Called by proto_hysteria_teardown.
+//
+// Distinguishes user ifdown (user_stop=true or error==5) from pppd-exit failure
+// (Mythos 5.2: even when pppd hit LCP timeout before the client wrote anything,
+// error!=0 records the holder slot as failed so the next bring-up moves to the
+// next slot).
+function method_holder_down(req) {
+	let a = req.args || {};
+	let name = a.interface;
+	if (!valid_name(name) || !ifaces[name])
+		return { ok: false };
+
+	let iface = ifaces[name];
+	let now = now_sec();
+	let user_stop = a.user_stop ? true : false;
+	let pppd_exit = (a.error != null && a.error !== '') ? int(a.error, 10) : null;
+
+	if (iface.pass_timer) {
+		iface.pass_timer.cancel();
+		iface.pass_timer = null;
+	}
+
+	st.on_bundle_down(iface, now);
+	stop_all_members(iface);
+
+	let holder = st.find_holder_slot(iface);
+	if (user_stop || pppd_exit == 5) {
+		iface.stopping = true;
+		iface.user_stopped = true;
+		if (holder)
+			st.on_attempt_end(iface, holder, 5, true, now);
+		clear_connectivity_targets(name);
+		delete ifaces[name];
+		log_info(sprintf('%s: stopped by user ifdown; state cleared for fresh next ifup', name));
+		return { ok: true, user_stop: true };
+	}
+
+	// Attempt failure (not user ifdown): record holder slot failure deterministically.
+	let res = null;
+	if (holder) {
+		if (!holder.client_err && type(a.reason) == 'string' && a.reason != '') {
+			holder.client_err = {
+				layer: (a.reason == 'AUTH_FAILED' || a.reason == 'NO_ROUTE') ? 'hy_auth' : 'transport',
+				code: a.reason,
+				permanent: (a.reason == 'AUTH_FAILED' || a.reason == 'NO_ROUTE'),
+				detail: a.detail || ''
+			};
+		}
+		res = st.on_attempt_end(iface, holder, pppd_exit, false, now);
+		log_warn(sprintf('%s: holder slot %d (%s) failed -> %s (%s)',
+			name, holder.slot, holder.key, res.state || 'failed',
+			res.error ? res.error.code : 'LINK_DOWN'));
+		if (res.was_established)
+			signal_connectivity('link_down', res.error ? res.error.code : 'LINK_DOWN');
+	}
+
+	// If every slot in the pass has now failed, flag fail-open or trigger DNS SD.
+	let dec = st.next_dial_decision(iface);
+	if (dec.action == 'pass_exhausted' && dec.fail_open_slot)
+		iface.fail_open_key = dec.fail_open_slot.key;
+
+	iface.need_dns_sd = ((res && res.need_dns_sd) || dec.action == 'pass_exhausted') ? true : false;
+
+	return {
+		ok: true,
+		state: res ? res.state : 'failed',
+		error: res ? res.error : null,
+		permanent: res ? (res.permanent ? true : false) : false,
+		need_dns_sd: iface.need_dns_sd,
+		pass_exhausted: (dec.action == 'pass_exhausted')
+	};
+}
+
+function method_dns_refresh(req) {
+	let a = req.args || {};
+	let name = a.interface;
+	if (!valid_name(name) || !ifaces[name])
+		return { ok: false, error: 'unknown interface' };
+
+	run_dns_sd(ifaces[name], 'manual', null);
+	return { ok: true };
+}
+
+function method_can_reuse(req) {
+	let a = req.args || {};
+	let name = a.interface;
+	if (!valid_name(name) || !ifaces[name])
+		return { reuse: false };
+
+	let iface = ifaces[name];
+	let same = (!iface.user_stopped && iface.config_digest == (a.config_digest || '') && length(iface.slots) > 0);
+	let reuse = (same && !iface.need_dns_sd);
+	return {
+		reuse: reuse,
+		slots: length(iface.slots),
+		pass: iface.pass_number,
+		need_dns_sd: iface.need_dns_sd ? true : false
+	};
+}
+
+function publish_ubus() {
+	try {
+		ubus_obj = conn.publish('hysteria.mgr', {
+			interfaces: {
+				call: method_interfaces,
+				args: { ubus_rpc_session: '' }
+			},
+			status: {
+				call: method_status,
+				args: { interface: '', ubus_rpc_session: '' }
+			},
+			iface_setup: {
+				call: method_iface_setup,
+				args: {
+					interface: '',
+					device: '',
+					multilink: false,
+					max_links: 0,
+					servers_ignored: 0,
+					bundle: '',
+					endpoint: '',
+					mtu: 0,
+					link_mru: 0,
+					mtu_configured: 0,
+					mtu_slot: 0,
+					mtu_server: '',
+					ipv6: '',
+					ipv6_cause: '',
+					ipv6_need: 0,
+					route_pin: false,
+					dns_discovery: false,
+					config_digest: '',
+					servers: [],
+					username: '',
+					password: '',
+					lcp_interval: 0,
+					lcp_failure: 0,
+					pppd_options: '',
+					template_yaml: '',
+					dns_server: '',
+					port_hop_range: '',
+					explicit_sni: false,
+					transport_mode: '',
+					faketcp_port: '',
+					tcp_probe_port: '',
+					faketcp_sni: '',
+					faketcp_secret: '',
+					disc_entries: []
+				}
+			},
+			holder_claim: {
+				call: method_holder_claim,
+				args: { interface: '', pid: 0 }
+			},
+			bundle_up: {
+				call: method_bundle_up,
+				args: { interface: '', device: '', bundle: '' }
+			},
+			bundle_down: {
+				call: method_bundle_down,
+				args: { interface: '' }
+			},
+			holder_down: {
+				call: method_holder_down,
+				args: { interface: '', error: 0, user_stop: false, reason: '', detail: '' }
+			},
+			dns_refresh: {
+				call: method_dns_refresh,
+				args: { interface: '' }
+			},
+			can_reuse: {
+				call: method_can_reuse,
+				args: { interface: '', config_digest: '' }
+			}
+		});
+	}
+	catch (e) {
+		log_err('ubus publish failed: ' + e);
+		ubus_obj = null;
+	}
+	return ubus_obj ? true : false;
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+
+function main() {
+	mkdirp(MGR_DIR, 0700);
+	uloop.init();
+
+	try {
+		uloop.guard(function(ex) {
+			log_err('unhandled exception in uloop callback: ' + ex);
+		});
+	}
+	catch (e) {
+	}
+
+	conn = ubus.connect();
+	if (!conn) {
+		log_err('cannot connect to ubus');
+		exit(1);
+	}
+
+	try {
+		ubus.guard(function(ex) {
+			log_err('unhandled exception in ubus callback: ' + ex);
+		});
+	}
+	catch (e) {
+	}
+
+	setup_event_socket();
+
+	if (!publish_ubus()) {
+		log_err('cannot publish hysteria.mgr on ubus');
+		exit(1);
+	}
+
+	watchdog_timer = uloop.timer(2000, watchdog_tick);
+	log_info(sprintf('started (schema %d, event socket %s)', st.SCHEMA, EVENT_SOCK));
+
+	uloop.run();
+	uloop.done();
+	if (ev_sock)
+		ev_sock.close();
+	fs.unlink(EVENT_SOCK);
+}
+
+main();

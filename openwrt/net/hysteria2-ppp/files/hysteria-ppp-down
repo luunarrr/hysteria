@@ -24,4 +24,10 @@ if [ -n "$HYSTERIA_GATE" ] && [ -n "$BUNDLE" ]; then
 	fi
 fi
 
+if [ -n "$HYSTERIA_IFACE" ] && [ -n "$BUNDLE" ] && command -v ubus >/dev/null 2>&1; then
+	hy_esc_iface=$(printf '%s' "$HYSTERIA_IFACE" | sed -e 's/[\\"]/\\&/g')
+	ubus call hysteria.mgr bundle_down "{\"interface\":\"$hy_esc_iface\"}" \
+		>/dev/null 2>&1 || true
+fi
+
 exec /lib/netifd/ppp-down "$@"

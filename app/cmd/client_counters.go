@@ -89,7 +89,7 @@ func newPPPCounterPublisher(c *pppbridge.Counters) *pppCounterPublisher {
 // publish to. That is the ordinary case off OpenWrt: nothing sets the variable,
 // so a plain client run costs neither the goroutine nor the timer.
 func (p *pppCounterPublisher) start() {
-	if p == nil || p.path == "" || p.counters == nil {
+	if p == nil || p.counters == nil || (p.path == "" && os.Getenv(pppEventsEnv) == "") {
 		return
 	}
 	if !p.started.CompareAndSwap(false, true) {
@@ -192,6 +192,7 @@ func (p *pppCounterPublisher) publish(s pppbridge.Snapshot, hist []pppSample, up
 	b.WriteString("hist=" + encodePPPHistory(hist) + "\n")
 
 	writeFileAtomically(p.path, b.String())
+	emitPPPStats(s, hist, uptime, p.sampleInterval.Milliseconds())
 }
 
 // histstep is published in milliseconds rather than seconds so that the value

@@ -45,6 +45,12 @@ list)
 call)
 	case "$2" in
 	interfaces)
+		if [ -z "${HYSTERIA_TEST_RUN_DIR:-}" ] && command -v ubus >/dev/null 2>&1; then
+			if mgr_out=$(ubus call hysteria.mgr interfaces '{}' 2>/dev/null) && [ -n "$mgr_out" ]; then
+				printf '%s\n' "$mgr_out"
+				exit 0
+			fi
+		fi
 		printf '{"interfaces":['
 		first=1
 		for name in $(hysteria_status_names); do
@@ -61,6 +67,27 @@ call)
 		# document of the whole router.
 		read -r input
 		iface=$(printf '%s' "$input" | jsonfilter -q -e '@.interface')
+
+		if [ -z "${HYSTERIA_TEST_RUN_DIR:-}" ] && command -v ubus >/dev/null 2>&1; then
+			if [ -n "$iface" ]; then
+				if hysteria_status_valid_name "$iface"; then
+					mgr_out=$(ubus call hysteria.mgr status "{\"interface\":\"$iface\"}" 2>/dev/null)
+					if [ -n "$mgr_out" ]; then
+						printf '%s\n' "$mgr_out"
+						exit 0
+					fi
+				else
+					printf '{}\n'
+					exit 0
+				fi
+			else
+				mgr_out=$(ubus call hysteria.mgr status '{}' 2>/dev/null)
+				if [ -n "$mgr_out" ]; then
+					printf '%s\n' "$mgr_out"
+					exit 0
+				fi
+			fi
+		fi
 
 		if [ -n "$iface" ]; then
 			# One interface. A name with nothing on record is reported as an object

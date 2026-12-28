@@ -906,7 +906,8 @@ hysteria_links_stop() {
 		"$(hysteria_disc_probe_cache "$config")" \
 		"$(hysteria_disc_check_file "$config")" \
 		"$(hysteria_disc_rotating_file "$config")"
-	rm -f "$(hysteria_dialgate_wait_file "$config")"
+	rm -f "$(hysteria_dialgate_wait_file "$config")" \
+		"/var/run/hysteria-mgr/$config.setup.json"
 }
 
 # The connectivity dial gate, at the one moment it can actually stop a dial.
@@ -1222,6 +1223,147 @@ hysteria_pre_derive_psk() {
 	printf '%s\n' "$out"
 }
 
+hysteria_mgr_running() {
+	[ -z "${HYSTERIA_TEST_RUN_DIR:-}" ] &&
+		command -v ubus >/dev/null 2>&1 &&
+		command -v jsonfilter >/dev/null 2>&1 &&
+		ubus list hysteria.mgr >/dev/null 2>&1
+}
+
+_hysteria_mgr_register_json() {
+	json_init
+	json_add_string interface "$config"
+	json_add_string device "$pppname"
+	json_add_boolean multilink "$use_mp"
+	json_add_int max_links "$active_limit"
+	json_add_int servers_ignored "${hysteria_extra_count:-0}"
+	[ -n "$bundle" ] && json_add_string bundle "$bundle"
+	[ -n "$endpoint" ] && json_add_string endpoint "$endpoint"
+	if [ "$use_mp" = 1 ] && [ -n "$bundle_mtu" ]; then
+		json_add_int mtu "$bundle_mtu"
+	else
+		json_add_int mtu "$link_mru"
+	fi
+	json_add_int link_mru "$link_mru"
+	json_add_int mtu_configured "$mtu"
+	[ -n "$HYSTERIA_LEARNED_SLOT" ] && json_add_int mtu_slot "$HYSTERIA_LEARNED_SLOT"
+	if [ -n "$HYSTERIA_LEARNED_SLOT" ]; then
+		local m_srv
+		m_srv=$(hysteria_server_of "$config" "$HYSTERIA_LEARNED_SLOT")
+		[ -n "$m_srv" ] && json_add_string mtu_server "$m_srv"
+	fi
+	case "$HYSTERIA_IPV6_STATE" in
+	ok) json_add_string ipv6 "ok" ;;
+	off) json_add_string ipv6 "off" ;;
+	too_small)
+		json_add_string ipv6 "mtu_too_small"
+		if [ -n "$HYSTERIA_LEARNED_SLOT" ]; then
+			json_add_string ipv6_cause "slot"
+		else
+			json_add_string ipv6_cause "configured"
+		fi
+		[ -n "$HYSTERIA_IPV6_NEED" ] && json_add_int ipv6_need "$HYSTERIA_IPV6_NEED"
+		;;
+	esac
+	json_add_boolean route_pin "$route_pin"
+	json_add_boolean dns_discovery "${dns_discovery:-0}"
+	json_add_string config_digest "$cfg_digest"
+	json_add_string username "${username:-}"
+	json_add_string password "${password:-}"
+	json_add_int lcp_interval "${interval:-5}"
+	json_add_int lcp_failure "${lcp_failure:-0}"
+	json_add_string pppd_options "${pppd_options:-}"
+	[ -f "$(hysteria_template_yaml "$config")" ] &&
+		json_add_string template_yaml "$(hysteria_template_yaml "$config")"
+	json_add_string dns_server "${dns_server:-}"
+	json_add_string port_hop_range "${disc_hop:-}"
+	json_add_boolean explicit_sni "$([ -n "$sni" ] && echo 1 || echo 0)"
+	json_add_string transport_mode "${transport_mode:-udp}"
+	json_add_string faketcp_port "${faketcp_port:-}"
+	json_add_string tcp_probe_port "${eff_ft_port:-}"
+	json_add_string faketcp_sni "${faketcp_sni:-}"
+	json_add_string faketcp_secret "${faketcp_secret:-}"
+
+	json_add_array disc_entries
+	if [ -n "${disc_entries:-}" ]; then
+		local IFS_SAVE="$IFS" de
+		IFS='
+'
+		set -f
+		for de in $disc_entries; do
+			set +f
+			[ -n "$de" ] && json_add_string "" "$de"
+		done
+		set +f
+		IFS="$IFS_SAVE"
+	fi
+	json_close_array
+
+	json_add_array servers
+	local si=1 sy ss so st
+	while [ "$si" -le "$slot_count" ]; do
+		sy=$(hysteria_slot_yaml "$config" "$si")
+		[ -n "$config_file" ] && [ "$si" = 1 ] && sy="$config_file"
+		ss=$(hysteria_server_of "$config" "$si")
+		[ -z "$ss" ] && [ -n "$config_file" ] && ss=$(sed -n "s/^server: //p" "$config_file" 2>/dev/null | tr -d "'\"")
+		so=$(hysteria_origin_of "$config" "$si")
+		st=$(hysteria_transport_of "$config" "$si")
+		json_add_object ""
+		json_add_string server "${ss:-}"
+		json_add_string origin "${so:-}"
+		json_add_string transport "${st:-}"
+		json_add_string yaml "${sy:-}"
+		json_close_object
+		si=$((si + 1))
+	done
+	json_close_array
+
+	json_dump
+}
+
+hysteria_mgr_register() {
+	local mgrdir="/var/run/hysteria-mgr" setupfile res
+	( umask 077; mkdir -p "$mgrdir" ) 2>/dev/null || return 1
+	chmod 700 "$mgrdir" 2>/dev/null || true
+	setupfile="$mgrdir/$config.setup.json"
+	# OPSEC: write credentials/setup payload to a mode-600 file inside the 0700
+	# manager directory so passwords and secrets never appear in ps / ubus argv.
+	if ! hysteria_private_file "$setupfile"; then
+		return 1
+	fi
+	if ! _hysteria_mgr_register_json >> "$setupfile"; then
+		rm -f "$setupfile"
+		return 1
+	fi
+	res=$(ubus call hysteria.mgr iface_setup "{\"interface\":\"$config\"}" 2>/dev/null) || {
+		rm -f "$setupfile"
+		return 1
+	}
+	rm -f "$setupfile"
+	[ "$(printf '%s' "$res" | jsonfilter -q -e '@.ok')" = "true" ]
+}
+
+_hysteria_mgr_holder_down_json() {
+	json_init
+	json_add_string interface "$config"
+	if [ -n "${ERROR:-}" ]; then
+		case "$ERROR" in
+		*[!0-9]*) ;;
+		*) json_add_int error "$ERROR" ;;
+		esac
+	fi
+	json_add_boolean user_stop "${HY_USER_STOP:-0}"
+	[ -n "${reason:-}" ] && json_add_string reason "$reason"
+	[ -n "${detail:-}" ] && json_add_string detail "$detail"
+	json_dump
+}
+
+hysteria_mgr_holder_down() {
+	local payload
+	payload=$(_hysteria_mgr_holder_down_json)
+	ubus call hysteria.mgr holder_down "$payload" >/dev/null 2>&1 || true
+}
+
 proto_hysteria_setup() {
 	local config="$1"
 
@@ -1417,7 +1559,14 @@ proto_hysteria_setup() {
 		fi
 	fi
 
+	local cfg_digest=""
+	cfg_digest=$(printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \
+		"$server" "$configured_extra_servers" "${dns_discovery:-0}" "${dns_server:-}" \
+		"$transport_mode" "${port_hop_range:-}" "${multilink:-auto}" "${max_links:-}" \
+		| md5sum 2>/dev/null | cut -c1-16)
+
 	local cfgfile slot_count=1 active_limit=1 capped=0
+	local disc_entries="" disc_hop="" eff_ft_port=""
 
 	if [ -n "$config_file" ]; then
 		cfgfile="$config_file"
@@ -1425,8 +1574,8 @@ proto_hysteria_setup() {
 	elif [ "$dns_discovery" = 1 ]; then
 		local resolve_cfg="/var/run/hysteria-$config-resolve.yaml"
 		local resolved_out="" resolve_rc=0 n=1 total_discovered=0
-		local disc_addr disc_origin tab_char disc_entries="" disc_key="" disc_hop=""
-		local eff_ft_port="" ft_addr="" ft_strip_hop=0
+		local disc_addr disc_origin tab_char disc_key=""
+		local ft_addr="" ft_strip_hop=0
 		tab_char=$(printf '\t')
 		[ "$port_hop_enabled" = 1 ] && disc_hop="$port_hop_range"
 		[ "$transport_mode" != "udp" ] && eff_ft_port=$(hysteria_faketcp_probe_port "$server")
@@ -1461,7 +1610,21 @@ proto_hysteria_setup() {
 
 		disc_key=$(hysteria_disc_key "$disc_entries" "$dns_server" "$disc_hop" "$multilink" 2>/dev/null || true)
 
-		resolved_out=$(/usr/bin/hysteria2-ppp "$@" 2>/dev/null) || resolve_rc=$?
+		# When hysteria-mgr already holds an in-progress pass for this config
+		# (e.g. walking slot 1 -> 2 -> 3 -> 4 after dial failures), reuse the
+		# cached resolved list instead of re-running WAN DNS SD on every slot.
+		local mgr_reuse=""
+		if hysteria_mgr_running && [ -n "$disc_key" ]; then
+			mgr_reuse=$(ubus call hysteria.mgr can_reuse \
+				"{\"interface\":\"$config\",\"config_digest\":\"$cfg_digest\"}" 2>/dev/null \
+				| jsonfilter -q -e '@.reuse')
+		fi
+
+		if [ "$mgr_reuse" = "true" ] && resolved_out=$(hysteria_resolved_cache_read "$config" "$disc_key"); then
+			resolve_rc=0
+		else
+			resolved_out=$(/usr/bin/hysteria2-ppp "$@" 2>/dev/null) || resolve_rc=$?
+		fi
 
 		if [ "$resolve_rc" -eq 0 ] && [ -n "$resolved_out" ]; then
 			[ -n "$disc_key" ] && hysteria_resolved_cache_write "$config" "$disc_key" "$resolved_out"
@@ -1633,6 +1796,8 @@ EOF
 			else
 				rm -f "$resolve_cfg"
 			fi
+		elif hysteria_mgr_running; then
+			mv -f "$resolve_cfg" "$(hysteria_template_yaml "$config")" 2>/dev/null || rm -f "$resolve_cfg"
 		else
 			rm -f "$resolve_cfg"
 		fi
@@ -1883,6 +2048,7 @@ EOF
 			echo "endpoint $(hysteria_ppp_quote "$endpoint")"
 			echo "mtu $bundle_mtu"
 			echo "mrru $link_mru"
+			echo "set HYSTERIA_IFACE=$config"
 			echo "set HYSTERIA_GATE=$(hysteria_gate_file "$config")"
 			echo "set HYSTERIA_FLOOR=$(hysteria_floor_file "$config")"
 			echo "set HYSTERIA_ROTOR=$(hysteria_rotor_file "$config")"
@@ -2018,6 +2184,24 @@ EOF
 		( proto_notify_error "$config" "$HY_FLOOR_REASON" )
 	fi
 
+	local interval lcp_failure
+	[ -n "$keepalive" ] || keepalive="5 1"
+	interval="${keepalive##*[, ]}"
+	[ "$interval" = "$keepalive" ] && interval=5
+	lcp_failure="${keepalive%%[, ]*}"
+
+	local use_mgr=0
+	if hysteria_mgr_running && hysteria_mgr_register; then
+		use_mgr=1
+		if [ "$use_mp" != 1 ]; then
+			set -- "$@" set "HYSTERIA_IFACE=$config" \
+				ip-up-script /lib/netifd/hysteria-ppp-up \
+				ip-down-script /lib/netifd/hysteria-ppp-down \
+				ipv6-up-script /lib/netifd/hysteria-ppp-up \
+				ipv6-down-script /lib/netifd/hysteria-ppp-down
+		fi
+	fi
+
 	# HYSTERIA_PPP_STATE is set here as well as on the bundle path, because a
 	# single-server interface has the same question asked of it -- "is the server
 	# connected" -- and the same answer available only from the client. Slot 1 is
@@ -2026,10 +2210,10 @@ EOF
 	pty_mtu=$(hysteria_pty_mtu_env "$(hysteria_slot_mtu "$config" 1)" "$cfgfile")
 	local pty_cmd="GOGC='$HYSTERIA_CLIENT_GOGC' GOMEMLIMIT='$HYSTERIA_CLIENT_GOMEMLIMIT' HYSTERIA_PPP_STATUS='$statusfile' HYSTERIA_PPP_STATE='$(hysteria_slot_client "$config" 1)' ${pty_mtu}HYSTERIA_PPP_BYTES='$(hysteria_slot_bytes "$config" 1)' ${pty_admission}$pty_pin/usr/bin/hysteria2-ppp client -c '$cfgfile'$pty_err"
 
-	if [ "$use_mp" = 1 ] || [ "$slot_count" -gt 1 ]; then
-		# Under MP (or a single-link rotation pool with multiple discovered LACs),
-		# this pppd does not dial a fixed server. It claims one from the pool,
-		# rotating across all discovered LACs up to active_limit concurrent links.
+	if [ "$use_mp" = 1 ] || [ "$slot_count" -gt 1 ] || [ "$use_mgr" = 1 ]; then
+		# Under MP (or a single-link rotation pool with multiple discovered LACs,
+		# or when hysteria-mgr coordinates the interface), this pppd does not dial
+		# a fixed server directly: it claims the next slot via hysteria2-ppp-dial.
 		#
 		# Deliberately no "kill -TERM $PPID" here. Signalling pppd when the
 		# transport dies is what turns one server's loss into a full rebuild, and
@@ -2039,23 +2223,7 @@ EOF
 		pty_cmd="${dial_floor}HY_ROUTE_PIN='$route_pin' /usr/libexec/hysteria2-ppp-dial '$config' '$slot_count'${dial_cap}"
 	fi
 
-	if [ "$use_mp" = 1 ]; then
-		# ppp.sh reads keepalive as "<failures> <interval>" and turns it into
-		# pppd's lcp-echo pair. Members parse it the same way and use the same
-		# values: under MP these echoes are per link, which makes them the only
-		# thing that notices one link going quiet while the others carry on.
-		local interval lcp_failure
-		# The same default ppp.sh applies at its line 135, before it splits the
-		# value. Omitting it is not a cosmetic difference: LuCI unsets keepalive
-		# whenever both advanced fields are left blank, so a stock configuration
-		# gives the holder "5 1" from ppp.sh and every member no echoes at all --
-		# and a member's LCP echo is the only thing that notices its own path going
-		# quiet while the bundle stays up on the others.
-		[ -n "$keepalive" ] || keepalive="5 1"
-		interval="${keepalive##*[, ]}"
-		[ "$interval" = "$keepalive" ] && interval=5
-		lcp_failure="${keepalive%%[, ]*}"
-
+	if [ "$use_mgr" != 1 ] && [ "$use_mp" = 1 ]; then
 		# The supervisors are handed a file rather than an argument list. The PPP
 		# password is in here, and anything a member pppd is given on its command
 		# line is readable from ps by every user on the router.
@@ -2145,13 +2313,25 @@ proto_hysteria_teardown() {
 	local config="$1"
 	local statusfile="/var/run/hysteria-$config.status"
 	local reason="" detail=""
-	local HY_HOLDER_REASON="" HY_HOLDER_DETAIL=""
+	local HY_HOLDER_REASON="" HY_HOLDER_DETAIL="" HY_USER_STOP=0
 	local holdererr errlines line
 
 	# Harvest the holder's failure record into the fail-open floor before
-	# hysteria_links_stop sweeps the per-slot files.
-	hysteria_floor_harvest "$config"
+	# hysteria_links_stop sweeps the per-slot files. Pass netifd's $ERROR so
+	# pppd-first timeouts (where the client was signalled mid-connect and left
+	# no .client file) still advance the cycle, while a user ifdown does not.
+	hysteria_floor_harvest "$config" "${ERROR:-}"
 	detail="$HY_HOLDER_DETAIL"
+
+	# Read terminal status file before notifying hysteria-mgr so permanent
+	# errors (AUTH_FAILED, NO_ROUTE) reach the manager even if the client
+	# event datagram was raced by teardown.
+	[ -f "$statusfile" ] && read -r reason < "$statusfile"
+	[ -n "$reason" ] || reason="$HY_HOLDER_REASON"
+
+	if hysteria_mgr_running; then
+		hysteria_mgr_holder_down
+	fi
 
 	# Supervisors first. They are gated on the bundle device, so they would stop
 	# on their own once it goes -- but only after a poll interval, and an ifdown
@@ -2159,12 +2339,6 @@ proto_hysteria_teardown() {
 	# kind of thing that turns into "the interface came back up by itself".
 	hysteria_links_stop "$config"
 
-	# netifd only ever sees pppd's exit code, and a hangup looks identical whether
-	# the credentials were rejected or the network dropped. The client leaves the
-	# real reason here, so a failure that retrying cannot fix can be named and
-	# stopped instead of looping forever.
-	[ -f "$statusfile" ] && read -r reason < "$statusfile"
-	[ -n "$reason" ] || reason="$HY_HOLDER_REASON"
 	rm -f "$statusfile" "$(hysteria_gate_file "$config")"
 
 	# Say it in syslog as well as on netifd's error channel. proto_notify_error

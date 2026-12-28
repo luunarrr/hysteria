@@ -67,6 +67,7 @@ func pppSessionUp(bytes *pppCounterPublisher, configuredMRU int) func(linkMRU, p
 		bytes.start()
 		writePPPStateUp(linkMRU)
 		writePPPLearnedMTU(configuredMRU, linkMRU, pathMRU)
+		emitPPPSessionUp(linkMRU, pathMRU)
 	}
 }
 
@@ -111,6 +112,7 @@ func writePPPStateDown(err error) {
 		b.WriteString("detail=" + detail + "\n")
 	}
 	writePPPStateFile(b.String())
+	emitPPPSessionDown(err)
 }
 
 // pppFailureReason maps an error onto the reason code and free text the status

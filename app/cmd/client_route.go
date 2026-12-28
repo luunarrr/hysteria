@@ -970,6 +970,7 @@ func (r *routePinner) check(ip net.IP) {
 	gw := routeGwString(parent.Gw)
 	pin := routePin{PID: os.Getpid(), Dst: dst.String(), Gw: gw, Dev: parent.Dev}
 	r.mine[pin.Dst] = pin
+	emitPPPRoutePin(pin.Dst, gw, pin.Dev)
 
 	r.renounce(r.pinsOtherThan(pin.Dst))
 
@@ -1181,6 +1182,9 @@ func (r *routePinner) release() {
 		gone = append(gone, p)
 	}
 	r.renounce(gone)
+	if len(r.mine) == 0 {
+		emitPPPRouteUnpin()
+	}
 }
 
 // flush rewrites this process's own lines of the ledger and carries every other

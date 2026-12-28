@@ -47,6 +47,15 @@ if [ -n "$HYSTERIA_TUNDNS" ] && { [ -n "$DNS1" ] || [ -n "$DNS2" ]; }; then
 	fi
 fi
 
+if [ -n "$HYSTERIA_IFACE" ] && command -v ubus >/dev/null 2>&1; then
+	hy_esc_iface=$(printf '%s' "$HYSTERIA_IFACE" | sed -e 's/[\\"]/\\&/g')
+	hy_esc_dev=$(printf '%s' "$IFNAME" | sed -e 's/[\\"]/\\&/g')
+	hy_esc_bundle=$(printf '%s' "${BUNDLE:-}" | sed -e 's/[\\"]/\\&/g')
+	ubus call hysteria.mgr bundle_up \
+		"{\"interface\":\"$hy_esc_iface\",\"device\":\"$hy_esc_dev\",\"bundle\":\"$hy_esc_bundle\"}" \
+		>/dev/null 2>&1 || true
+fi
+
 # 2. Pin the bundle MTU.
 #
 # pppd sizes the bundle device from MIN(peer MRRU, our MRU), and the peer is free

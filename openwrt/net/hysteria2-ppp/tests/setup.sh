@@ -1006,5 +1006,93 @@ chk "15g. dual-transport DNS SD with max_links=2 keeps all 6 slots (3 LACs x 2)"
 	"$SETUP_RC|$(meta_line slots)|$(meta_line max_links)|$([ -f "$RUN/hysteria-$CFG-6.yaml" ] && echo ok || echo missing)" \
 	"0|6|2|ok"
 
+# --- 16. holder redial advances past pppd-first LCP timeout (Mythos 5.2) ------
+
+# Dual-transport 4 slots: slot 1 (udp node1) & slot 2 (faketcp node1) fail with
+# client errors; slot 3 (udp node2) times out in pppd LCP first so the client is
+# signalled mid-connect and writes no .client file. The next dial must take slot 4.
+fresh
+json_add_string extra_server '198.51.100.20:443'
+json_add_string transport 'dual'
+run_setup
+# Slot 1: client error
+printf 'pid=999991\nrole=holder\nstate=dialling\n' > "$RUN/hysteria-$CFG-1.state"
+printf 'state=down\nreason=LINK_DOWN\n' > "$RUN/hysteria-$CFG-1.client"
+ERROR=16 proto_hysteria_teardown "$CFG"
+
+seed_config
+json_add_string extra_server '198.51.100.20:443'
+json_add_string transport 'dual'
+run_setup
+chk "16a. after slot 1 client error, next claim takes slot 2" \
+	"$(hysteria_claim_slot "$CFG" 4)" "2"
+printf 'pid=999992\nrole=holder\nstate=dialling\n' > "$RUN/hysteria-$CFG-2.state"
+printf 'state=down\nreason=LINK_DOWN\n' > "$RUN/hysteria-$CFG-2.client"
+ERROR=16 proto_hysteria_teardown "$CFG"
+
+seed_config
+json_add_string extra_server '198.51.100.20:443'
+json_add_string transport 'dual'
+run_setup
+chk "16b. after slots 1-2 client errors, next claim takes slot 3" \
+	"$(hysteria_claim_slot "$CFG" 4)" "3"
+# Slot 3: pppd timed out first -> NO .client file at all, ERROR=16
+printf 'pid=999993\nrole=holder\nstate=dialling\n' > "$RUN/hysteria-$CFG-3.state"
+rm -f "$RUN/hysteria-$CFG-3.client"
+ERROR=16 proto_hysteria_teardown "$CFG"
+
+seed_config
+json_add_string extra_server '198.51.100.20:443'
+json_add_string transport 'dual'
+run_setup
+chk "16c. after slot 3 pppd-first timeout with no .client file, next claim takes slot 4" \
+	"$(hysteria_claim_slot "$CFG" 4)" "4"
+
+# Also works when $ERROR is empty if the holder pid already exited without .client.
+fresh
+json_add_string extra_server '198.51.100.20:443'
+json_add_string transport 'dual'
+run_setup
+printf 'pid=999991\nrole=holder\nstate=dialling\n' > "$RUN/hysteria-$CFG-1.state"
+rm -f "$RUN/hysteria-$CFG-1.client"
+ERROR="" proto_hysteria_teardown "$CFG"
+seed_config
+json_add_string extra_server '198.51.100.20:443'
+json_add_string transport 'dual'
+run_setup
+chk "16d. dead holder with no .client and empty ERROR still advances to slot 2" \
+	"$(hysteria_claim_slot "$CFG" 4)" "2"
+
+# User ifdown while a holder is actively dialling (live pid, empty ERROR, no .client)
+# must NOT leave a failure record that makes the next ifup skip slot 1.
+fresh
+json_add_string extra_server '198.51.100.20:443'
+json_add_string transport 'dual'
+run_setup
+printf 'pid=%s\nrole=holder\nstate=dialling\n' "$$" > "$RUN/hysteria-$CFG-1.state"
+rm -f "$RUN/hysteria-$CFG-1.client"
+ERROR="" proto_hysteria_teardown "$CFG"
+seed_config
+json_add_string extra_server '198.51.100.20:443'
+json_add_string transport 'dual'
+run_setup
+chk "16e. user ifdown during active dial does not poison floor; next ifup starts at slot 1" \
+	"$(hysteria_claim_slot "$CFG" 4)" "1"
+
+# User stop with pppd EXIT_USER_REQUEST (ERROR=5) also leaves next ifup clean at slot 1.
+fresh
+json_add_string extra_server '198.51.100.20:443'
+json_add_string transport 'dual'
+run_setup
+printf 'pid=999991\nrole=holder\nstate=dialling\n' > "$RUN/hysteria-$CFG-1.state"
+rm -f "$RUN/hysteria-$CFG-1.client"
+ERROR=5 proto_hysteria_teardown "$CFG"
+seed_config
+json_add_string extra_server '198.51.100.20:443'
+json_add_string transport 'dual'
+run_setup
+chk "16f. pppd EXIT_USER_REQUEST (ERROR=5) does not poison floor; next ifup starts at slot 1" \
+	"$(hysteria_claim_slot "$CFG" 4)" "1"
+
 DONE=1
 exit $fail

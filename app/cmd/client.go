@@ -1162,6 +1162,8 @@ func runClient(v *viper.Viper) {
 		}
 	}
 
+	emitPPPDialing()
+
 	var c client.Client
 	var err error
 	if pinning {
@@ -1170,6 +1172,7 @@ func runClient(v *viper.Viper) {
 		}, signalChan)
 		if !finished {
 			signal.Stop(signalChan)
+			emitPPPSignalled()
 			logger.Info("received signal while connecting, shutting down")
 			return
 		}
@@ -1279,6 +1282,7 @@ func runClient(v *viper.Viper) {
 
 	select {
 	case <-signalChan:
+		emitPPPSignalled()
 		logger.Info("received signal, shutting down gracefully")
 	case r := <-runnerChan:
 		if r.OK {

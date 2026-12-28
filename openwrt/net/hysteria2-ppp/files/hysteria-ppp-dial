@@ -46,19 +46,66 @@ trap 'release' EXIT
 trap 'release; exit 143' TERM
 trap 'release; exit 130' INT
 
-if [ -n "$HY_FLOOR_SLOT" ]; then
-	SLOT=$(hysteria_claim_specific_slot "$CONFIG" "$COUNT" "$HY_FLOOR_SLOT") ||
-		SLOT=$(hysteria_claim_slot "$CONFIG" "$COUNT" "$MAX_ACTIVE") || {
+MGR_CLAIMED=0
+MGR_YAML=""
+MGR_KEY=""
+MGR_ATTEMPT=""
+MGR_SOCK=""
+MGR_FAIL_OPEN=""
+MGR_ROUTE_PIN=""
+
+if command -v ubus >/dev/null 2>&1 && command -v jsonfilter >/dev/null 2>&1 &&
+	ubus list hysteria.mgr >/dev/null 2>&1; then
+	mgr_res=$(ubus call hysteria.mgr holder_claim "{\"interface\":\"$CONFIG\",\"pid\":$$}" 2>/dev/null)
+	if [ -n "$mgr_res" ] && [ "$(printf '%s' "$mgr_res" | jsonfilter -q -e '@.ok')" = "true" ]; then
+		SLOT=$(printf '%s' "$mgr_res" | jsonfilter -q -e '@.slot')
+		MGR_YAML=$(printf '%s' "$mgr_res" | jsonfilter -q -e '@.yaml')
+		MGR_KEY=$(printf '%s' "$mgr_res" | jsonfilter -q -e '@.key')
+		MGR_ATTEMPT=$(printf '%s' "$mgr_res" | jsonfilter -q -e '@.attempt_id')
+		MGR_SOCK=$(printf '%s' "$mgr_res" | jsonfilter -q -e '@.event_sock')
+		MGR_FAIL_OPEN=$(printf '%s' "$mgr_res" | jsonfilter -q -e '@.fail_open')
+		MGR_ROUTE_PIN=$(printf '%s' "$mgr_res" | jsonfilter -q -e '@.route_pin')
+		if [ -n "$SLOT" ] && [ -n "$MGR_YAML" ]; then
+			MGR_CLAIMED=1
+			trap - EXIT TERM INT
+			if [ "$MGR_FAIL_OPEN" = "true" ]; then
+				HYSTERIA_PPP_ADMISSION=off
+				export HYSTERIA_PPP_ADMISSION
+			fi
+			if [ "$MGR_ROUTE_PIN" = "true" ]; then
+				HY_ROUTE_PIN=1
+			elif [ "$MGR_ROUTE_PIN" = "false" ]; then
+				HY_ROUTE_PIN=0
+			fi
+			if [ -n "$MGR_SOCK" ]; then
+				HYSTERIA_PPP_EVENTS="$MGR_SOCK"
+				HYSTERIA_PPP_IFACE="$CONFIG"
+				HYSTERIA_PPP_SLOT_KEY="$MGR_KEY"
+				HYSTERIA_PPP_ATTEMPT="$MGR_ATTEMPT"
+				export HYSTERIA_PPP_EVENTS HYSTERIA_PPP_IFACE HYSTERIA_PPP_SLOT_KEY HYSTERIA_PPP_ATTEMPT
+			fi
+		fi
+	else
+		log err "hysteria-mgr refused holder claim"
+		exit 1
+	fi
+fi
+
+if [ "$MGR_CLAIMED" = 0 ]; then
+	if [ -n "$HY_FLOOR_SLOT" ]; then
+		SLOT=$(hysteria_claim_specific_slot "$CONFIG" "$COUNT" "$HY_FLOOR_SLOT") ||
+			SLOT=$(hysteria_claim_slot "$CONFIG" "$COUNT" "$MAX_ACTIVE") || {
+			log err "no free server slot to dial"
+			exit 1
+		}
+		HYSTERIA_PPP_ADMISSION=off
+		export HYSTERIA_PPP_ADMISSION
+	elif ! SLOT=$(hysteria_claim_slot "$CONFIG" "$COUNT" "$MAX_ACTIVE"); then
+		# Every server is already being dialled by a supervisor. Nothing useful is
+		# left to do here, and exiting hands pppd a hangup it will report normally.
 		log err "no free server slot to dial"
 		exit 1
-	}
-	HYSTERIA_PPP_ADMISSION=off
-	export HYSTERIA_PPP_ADMISSION
-elif ! SLOT=$(hysteria_claim_slot "$CONFIG" "$COUNT" "$MAX_ACTIVE"); then
-	# Every server is already being dialled by a supervisor. Nothing useful is
-	# left to do here, and exiting hands pppd a hangup it will report normally.
-	log err "no free server slot to dial"
-	exit 1
+	fi
 fi
 
 log notice "dialling $(hysteria_server_of "$CONFIG" "$SLOT") (slot $SLOT)"
@@ -149,7 +196,7 @@ fi
 # Truncated per attempt rather than appended across them, because the holder is
 # one process at a time and teardown replays whatever the last one wrote.
 ERRFILE=$(hysteria_holder_err "$CONFIG")
-CFG=$(hysteria_slot_yaml "$CONFIG" "$SLOT")
+CFG="${MGR_YAML:-$(hysteria_slot_yaml "$CONFIG" "$SLOT")}"
 
 GOGC="${GOGC:-$HYSTERIA_CLIENT_GOGC}"
 GOMEMLIMIT="${GOMEMLIMIT:-$HYSTERIA_CLIENT_GOMEMLIMIT}"
