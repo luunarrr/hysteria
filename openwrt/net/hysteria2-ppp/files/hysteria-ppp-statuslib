@@ -455,7 +455,38 @@ _hysteria_status_names() {
 		esac
 		st_names="$st_names${st_names:+ }$name"
 	done
+
+	for file in "$dir"/hysteria-*.lastlinks; do
+		[ -f "$file" ] || continue
+		name=${file#"$dir"/hysteria-}
+		name=${name%.lastlinks}
+		hysteria_status_valid_name "$name" || continue
+		case " $st_names " in
+		*" $name "*) continue ;;
+		esac
+		st_names="$st_names${st_names:+ }$name"
+	done
 	return 0
+}
+
+_hysteria_status_lastlinks_json() {
+	local config="$1" dstate="${2:-retrying}"
+	local file tab slot srv orig tr entry
+	st_lastlinks=""
+	hysteria_status_valid_name "$config" || return 1
+	file=$(hysteria_lastlinks_file "$config")
+	[ -r "$file" ] || return 1
+	tab=$(printf '\t')
+	while IFS="$tab" read -r slot srv orig tr; do
+		_hysteria_status_number "$slot" || continue
+		[ -n "$srv" ] || continue
+		entry="{\"slot\":$slot,\"server\":\"$(hysteria_json_escape "$srv")\""
+		[ -n "$orig" ] && entry="$entry,\"origin\":\"$(hysteria_json_escape "$orig")\""
+		[ -n "$tr" ] && entry="$entry,\"transport\":\"$(hysteria_json_escape "$tr")\""
+		entry="$entry,\"state\":\"$dstate\"}"
+		st_lastlinks="${st_lastlinks:+$st_lastlinks,}$entry"
+	done 2>/dev/null < "$file"
+	[ -n "$st_lastlinks" ]
 }
 
 # The same list, one name per line, for a caller that wants it as output.
@@ -929,7 +960,10 @@ hysteria_status_json() {
 	[ "$links_target" -lt "$meta_slots" ] && printf ',"links_pool":%s' "$meta_slots"
 	printf ',"servers_ignored":%s' "$meta_servers_ignored"
 	printf ',"supervisors_spare":%s' "$spare"
+	local st_iferr=""
+	[ "$device_up" = 0 ] && _hysteria_status_iferr_json "$config"
 	[ -n "$st_gate" ] && printf ',"gate":%s' "$st_gate"
+	[ -n "$st_iferr" ] && printf ',"last_error":%s' "$st_iferr"
 	printf ',"links":[%s]}' "$links"
 }
 
@@ -953,15 +987,39 @@ hysteria_status_json() {
 # "up" is false and stated rather than left out, because every reader of this
 # document branches on it first and an absent flag would be read as one. "state"
 # is waiting or held, as st_gate_mode gives it.
+_hysteria_status_iferr_json() {
+	local config="$1"
+	local file ie_code="" ie_at="" ie_detail="" now="" age="" st_elapsed=""
+	st_iferr=""
+	hysteria_status_valid_name "$config" || return 1
+	file=$(hysteria_iferr_file "$config")
+	_hysteria_read_kv "$file" ie_ || return 1
+	[ -n "$ie_code" ] || return 1
+	now=$(hysteria_uptime 2>/dev/null || echo "")
+	if _hysteria_status_elapsed "$now" "$ie_at"; then
+		age="$st_elapsed"
+	fi
+	st_iferr="{\"code\":\"$(hysteria_json_escape "$ie_code")\""
+	[ -n "$age" ] && st_iferr="$st_iferr,\"ago\":$age"
+	[ -n "$ie_detail" ] && st_iferr="$st_iferr,\"detail\":\"$(hysteria_json_escape "$ie_detail")\""
+	st_iferr="$st_iferr}"
+	return 0
+}
+
 hysteria_status_gate_only_json() {
 	local config="$1"
-	local st_gate st_gate_mode st_elapsed
+	local st_gate st_gate_mode st_elapsed st_lastlinks=""
 
 	_hysteria_status_gate "$config" || return 1
 	[ -n "$st_gate" ] || return 1
 
-	printf '{"interface":"%s","up":false,"state":"%s","gate":%s}' \
-		"$(hysteria_json_escape "$config")" "$st_gate_mode" "$st_gate"
+	if _hysteria_status_lastlinks_json "$config" idle; then
+		printf '{"interface":"%s","up":false,"state":"%s","gate":%s,"links":[%s]}' \
+			"$(hysteria_json_escape "$config")" "$st_gate_mode" "$st_gate" "$st_lastlinks"
+	else
+		printf '{"interface":"%s","up":false,"state":"%s","gate":%s}' \
+			"$(hysteria_json_escape "$config")" "$st_gate_mode" "$st_gate"
+	fi
 }
 
 # hysteria_status_one_json prints one interface whatever this collector knows of
@@ -979,9 +1037,17 @@ hysteria_status_gate_only_json() {
 # a named interface and the same interface in the list cannot be described
 # differently.
 hysteria_status_one_json() {
+	local st_lastlinks="" st_iferr=""
 	hysteria_status_valid_name "$1" || return 1
 	hysteria_status_json "$1" && return 0
 	hysteria_status_gate_only_json "$1" && return 0
+	if _hysteria_status_lastlinks_json "$1" retrying; then
+		_hysteria_status_iferr_json "$1"
+		printf '{"interface":"%s","up":false,"state":"down"' "$(hysteria_json_escape "$1")"
+		[ -n "$st_iferr" ] && printf ',"last_error":%s' "$st_iferr"
+		printf ',"links":[%s]}' "$st_lastlinks"
+		return 0
+	fi
 	printf '{"interface":"%s","state":"unknown"}' "$1"
 }
 

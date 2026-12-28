@@ -1470,6 +1470,7 @@ proto_hysteria_setup() {
 				"$config: DNS service discovery failed, reusing cached server addresses"
 		else
 			rm -f "$resolve_cfg"
+			hysteria_iferr_write "$config" "DNS_RESOLVE_FAILED"
 			( proto_notify_error "$config" "DNS_RESOLVE_FAILED" )
 			[ "$HYSTERIA_NO_RESOLVE_SLEEP" = 1 ] || sleep 5
 			return 1
@@ -1561,6 +1562,7 @@ EOF
 		fi
 		if [ "$slot_count" -lt 1 ]; then
 			rm -f "$resolve_cfg"
+			hysteria_iferr_write "$config" "DNS_RESOLVE_FAILED"
 			( proto_notify_error "$config" "DNS_RESOLVE_FAILED" )
 			[ "$HYSTERIA_NO_RESOLVE_SLEEP" = 1 ] || sleep 5
 			return 1
@@ -1750,6 +1752,7 @@ EOF
 	fi
 	[ "$use_mp" = 1 ] && bundle_mtu=$((link_mru - HYSTERIA_MP_OVERHEAD))
 	hysteria_ipv6_apply "$config" "$link_mru" "$use_mp" "$HYSTERIA_LEARNED_SLOT"
+	[ -n "$config_file" ] || hysteria_lastlinks_save "$config" "$slot_count"
 	[ -n "$config_file" ] || hysteria_connectivity_targets_sync "$config" "$slot_count"
 
 	# ppp.sh names the device "${proto}-${config}" unless the config carries a
@@ -2173,6 +2176,7 @@ proto_hysteria_teardown() {
 	# the holder's half, and the holder is the link whose failure takes the
 	# interface down.
 	if [ -n "$reason" ]; then
+		hysteria_iferr_write "$config" "$reason" "$detail"
 		if [ -n "$detail" ]; then
 			logger -t hysteria -p daemon.warn "$config: link ended: $reason ($detail)"
 		else

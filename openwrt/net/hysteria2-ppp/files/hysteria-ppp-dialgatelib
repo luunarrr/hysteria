@@ -771,11 +771,11 @@ hysteria_dialgate_rule_text() {
 # is a setup script that netifd may signal at any moment, and a shell runs a
 # trap only when its foreground command has returned.
 hysteria_dialgate_recheck() {
-	local args='{}'
+	local args='{"source":"hysteria"}'
 
 	if [ -n "$1" ]; then
 		hysteria_status_valid_name "$1" || return 0
-		args="{\"uplink\":\"$1\"}"
+		args="{\"uplink\":\"$1\",\"source\":\"hysteria\"}"
 	fi
 	ubus -t 2 call connectivity recheck "$args" >/dev/null 2>&1 </dev/null &
 	return 0

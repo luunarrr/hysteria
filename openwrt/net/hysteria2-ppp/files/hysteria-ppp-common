@@ -77,6 +77,64 @@ hysteria_slot_pppdlog() { echo "/var/run/hysteria-$1-$2.pppd.log"; }
 # credential in it, however careful it intends to be with what it prints.
 hysteria_meta_file() { echo "/var/run/hysteria-$1.meta"; }
 
+# Last known server list for an interface (mode 644, non-secret: slot, server,
+# origin, transport). Preserved across teardown/redial so status readers keep
+# showing the server list until a redial replaces it with an updated list.
+hysteria_lastlinks_file() { echo "${HYSTERIA_TEST_RUN_DIR:-/var/run}/hysteria-$1.lastlinks"; }
+
+# Last interface-level error (mode 644, non-secret: code, detail, at).
+hysteria_iferr_file() { echo "${HYSTERIA_TEST_RUN_DIR:-/var/run}/hysteria-$1.iferr"; }
+
+hysteria_iferr_write() {
+	local config="$1" code="$2" detail="${3:-}"
+	local file tmp now
+	[ -n "$config" ] && [ -n "$code" ] || return 0
+	file=$(hysteria_iferr_file "$config")
+	tmp="${file}.tmp.$$"
+	now=$(hysteria_uptime 2>/dev/null || echo "")
+	{
+		printf 'code=%s\n' "$code"
+		[ -n "$now" ] && printf 'at=%s\n' "$now"
+		[ -n "$detail" ] && printf 'detail=%s\n' "$(printf '%s' "$detail" | tr '\r\n' '  ')"
+	} > "$tmp" 2>/dev/null || { rm -f "$tmp"; return 0; }
+	chmod 644 "$tmp" 2>/dev/null || true
+	mv -f "$tmp" "$file" 2>/dev/null || rm -f "$tmp"
+	return 0
+}
+
+hysteria_iferr_clear() {
+	[ -n "$1" ] && rm -f "$(hysteria_iferr_file "$1")"
+	return 0
+}
+
+hysteria_lastlinks_save() {
+	local config="$1" count="${2:-1}"
+	local file tmp n=1 srv orig tr tab
+	[ -n "$config" ] || return 0
+	case "$count" in
+	"" | *[!0-9]*) return 0 ;;
+	esac
+	[ "$count" -ge 1 ] || return 0
+	file=$(hysteria_lastlinks_file "$config")
+	tmp="${file}.tmp.$$"
+	tab=$(printf '\t')
+	: > "$tmp" 2>/dev/null || return 0
+	chmod 644 "$tmp" 2>/dev/null || true
+	while [ "$n" -le "$count" ]; do
+		srv=$(hysteria_server_of "$config" "$n")
+		orig=$(hysteria_origin_of "$config" "$n")
+		tr=$(hysteria_transport_of "$config" "$n")
+		[ -n "$srv" ] && printf '%s%s%s%s%s%s%s\n' "$n" "$tab" "$srv" "$tab" "$orig" "$tab" "$tr" >> "$tmp"
+		n=$((n + 1))
+	done
+	if [ -s "$tmp" ]; then
+		mv -f "$tmp" "$file" 2>/dev/null || rm -f "$tmp"
+	else
+		rm -f "$tmp"
+	fi
+	return 0
+}
+
 # hysteria_slot_mtu names where a slot's client records the link MRU its session
 # supports, which is the figure the next bring-up starts pppd with. The client
 # writes it at every session-up, also when it equals the configured MRU, and
@@ -2551,6 +2609,7 @@ hysteria_connectivity_targets_sync() {
 	local config="$1" count="${2:-1}"
 	local i=1 yaml srv host fam tid seen=" " items="" item
 
+	hysteria_lastlinks_save "$config" "$count"
 	command -v ubus >/dev/null 2>&1 || return 0
 	[ -n "$config" ] || return 0
 

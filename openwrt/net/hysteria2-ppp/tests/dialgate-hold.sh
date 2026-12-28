@@ -404,13 +404,13 @@ hysteria_dialgate_recheck wan
 rc=$?
 wait
 chk "1n2. a fresh probe is asked for by uplink name" \
-	"$(ubus_log)" '-t 2 call connectivity recheck {"uplink":"wan"}'
+	"$(ubus_log)" '-t 2 call connectivity recheck {"uplink":"wan","source":"hysteria"}'
 chk "1n3. and a daemon that does not answer is not an error" "rc=$rc" "rc=0"
 rm -f "$BASE/ubus.log"
 hysteria_dialgate_recheck ""
 wait
 chk "1n4. with no name it is asked for every uplink" \
-	"$(ubus_log)" '-t 2 call connectivity recheck {}'
+	"$(ubus_log)" '-t 2 call connectivity recheck {"source":"hysteria"}'
 rm -f "$BASE/ubus.log"
 hysteria_dialgate_recheck 'wan","x":"y'
 wait
