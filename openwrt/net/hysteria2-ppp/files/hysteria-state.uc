@@ -179,6 +179,7 @@ function make_slot(index, entry, now) {
 		role: null,
 		state: ST_IDLE,
 		state_since: now,
+		attempted_pass: 0,
 		attempt_id: 0,
 		pid: null,
 		client_pid: null,
@@ -406,10 +407,13 @@ function pick_fail_open_slot(iface) {
 	let best_score = -1;
 	let has_degraded = false;
 
+	let cur_pass = iface.pass_number || 1;
 	for (let s in iface.slots) {
 		if (s.draining)
 			continue;
-		if (s.state == ST_IDLE || s.state == ST_CONNECTING || s.state == ST_CONNECTED || s.state == ST_CARRYING)
+		if (s.state == ST_CONNECTING || s.state == ST_CONNECTED || s.state == ST_CARRYING)
+			return null;
+		if (s.state != ST_BLOCKED && (s.attempted_pass || 0) < cur_pass)
 			return null;
 		if (s.last_event && s.last_event.code == 'LINK_DEGRADED') {
 			has_degraded = true;
@@ -457,11 +461,16 @@ function next_dial_decision(iface) {
 		iface.fail_open_key = null;
 	}
 
-	// Deterministic top-down scan: slot 1 -> slot N, pick first idle slot.
+	// Deterministic top-down scan: slot 1 -> slot N, pick first eligible slot
+	// not yet attempted in the current pass. Slots retain their Failed/Refused
+	// state and timer until their turn comes up in the new pass.
+	let cur_pass = iface.pass_number || 1;
 	for (let s in iface.slots) {
 		if (s.draining)
 			continue;
-		if (s.state == ST_IDLE)
+		if (s.state == ST_CARRYING || s.state == ST_CONNECTED || s.state == ST_CONNECTING || s.state == ST_BLOCKED)
+			continue;
+		if ((s.attempted_pass || 0) < cur_pass)
 			return { action: 'dial', slot: s, fail_open: false };
 	}
 
@@ -471,28 +480,21 @@ function next_dial_decision(iface) {
 	};
 }
 
-// Starts a new pass after all slots in the previous pass failed.
-// Resets retryable failed slots back to idle while preserving their RX/TX and
-// last_event; blocked (AUTH_FAILED/NO_ROUTE) slots stay blocked.
+// Starts a new pass after all slots in the previous pass were attempted.
+// Does NOT reset Failed/Refused slots back to Idle — each slot keeps its
+// previous state, For timer, RX/TX, and last_event until it is dialed again.
 function begin_next_pass(iface, now) {
 	iface.pass_number = (iface.pass_number || 1) + 1;
 	iface.pass_cooldown_until = 0;
 
-	let reset_count = 0;
+	let eligible = 0;
 	for (let s in iface.slots) {
 		if (s.draining)
 			continue;
-		if (s.state == ST_FAILED || s.state == ST_REFUSED) {
-			s.state = ST_IDLE;
-			s.state_since = now;
-			s.client_err = null;
-			s.client_signalled = false;
-			s.pppd_join = null;
-			s.pppd_auth = null;
-			reset_count++;
-		}
+		if (s.state == ST_IDLE || s.state == ST_FAILED || s.state == ST_REFUSED)
+			eligible++;
 	}
-	return reset_count;
+	return eligible;
 }
 
 // Records the start of a dial attempt on a slot.
@@ -502,6 +504,7 @@ function on_dial_start(iface, slot, role, pid, now) {
 	let attempt_id = iface.next_attempt_id++;
 	slot.role = role;
 	slot.attempt_id = attempt_id;
+	slot.attempted_pass = iface.pass_number || 1;
 	slot.pid = pid;
 	slot.client_pid = null;
 	slot.joined = null;
@@ -750,6 +753,7 @@ function on_attempt_end(iface, slot, pppd_exit, user_stop, now) {
 	if (user_stop || pppd_exit == 5) {
 		slot.state = ST_IDLE;
 		slot.state_since = now;
+		slot.attempted_pass = 0;
 		return { was_established: was_established, need_dns_sd: false, permanent: false, user_stop: true };
 	}
 

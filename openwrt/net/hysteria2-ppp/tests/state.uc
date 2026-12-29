@@ -131,10 +131,19 @@ chk('3c. surviving slot keeps its rx_bytes after reorder', iface.slots[1].rx_byt
 chk('3d. surviving slot keeps its failed state', iface.slots[1].state, 'failed');
 chk('3e. new slot at index 1 starts idle', iface.slots[0].state, 'idle');
 
-// Next pass resets failed slot 2 to idle while preserving rx_bytes until new session_up.
+// Next pass keeps failed slot in failed state (never resets to idle) while
+// preserving its For timer and rx_bytes until dialed again and session_up.
+let failed_since = iface.slots[1].state_since;
 st.begin_next_pass(iface, 240);
-chk('3f. pass reset moves failed slot to idle', iface.slots[1].state, 'idle');
-chk('3g. pass reset keeps previous rx_bytes before new session_up', iface.slots[1].rx_bytes, 500000);
+chk('3f. pass advance keeps failed slot in failed state (not idle)', iface.slots[1].state, 'failed');
+chk('3f2. pass advance preserves failed slot state_since timer', iface.slots[1].state_since, failed_since);
+chk('3g. pass advance keeps previous rx_bytes before new session_up', iface.slots[1].rx_bytes, 500000);
+let dec_p2 = st.next_dial_decision(iface);
+chk('3g2. next pass starts top-down at slot 1', dec_p2.action + ':' + (dec_p2.slot ? dec_p2.slot.slot : 0), 'dial:1');
+let p2a1 = st.on_dial_start(iface, iface.slots[0], 'holder', 1009, 240);
+st.on_attempt_end(iface, iface.slots[0], 16, false, 240);
+let dec_p2_2 = st.next_dial_decision(iface);
+chk('3g3. next pass retries failed slot 2 without resetting it to idle first', dec_p2_2.action + ':' + (dec_p2_2.slot ? dec_p2_2.slot.slot : 0), 'dial:2');
 
 // New session_up on slot 2 clears RX/TX to 0 (clear-and-new).
 let a5 = st.on_dial_start(iface, iface.slots[1], 'holder', 1005, 241);
