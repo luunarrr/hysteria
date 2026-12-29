@@ -673,7 +673,10 @@ function on_bundle_up(iface, info, now) {
 	let has_bundle = (type(info.bundle) == 'string' && info.bundle != '');
 	if (iface.multilink && has_bundle) {
 		iface.bundle_formed = true;
-		iface.bundle = info.bundle;
+		// Keep iface.bundle as the configured pppd bundle option name (e.g.
+		// "hysteria-hyena"): pppd's $BUNDLENAME is its internal TDB key
+		// ('""/local:.../hysteria-hyena'), which would break member bundle joins
+		// if passed back into member pppd's "bundle" option.
 	}
 	else if (!iface.multilink) {
 		iface.bundle_formed = false;
@@ -880,8 +883,7 @@ function render_interface(iface, now, dev_stats, gate_info) {
 		links_configured: active_limit(iface),
 		links_up: links_up,
 		servers_ignored: iface.servers_ignored,
-		pass: iface.pass_number,
-		links: links
+		pass: iface.pass_number
 	};
 
 	if (length(iface.slots) > active_limit(iface))
@@ -940,6 +942,10 @@ function render_interface(iface, now, dev_stats, gate_info) {
 			ie.detail = iface.last_error.detail;
 		doc.last_error = ie;
 	}
+
+	// Emit links last so compact-JSON stream consumers (hysteria-ppp-status)
+	// can split interface metadata before '"links":[' cleanly.
+	doc.links = links;
 
 	return doc;
 }
