@@ -1331,7 +1331,9 @@ hysteria_mgr_register() {
 	if ! hysteria_private_file "$setupfile"; then
 		return 1
 	fi
-	if ! _hysteria_mgr_register_json >> "$setupfile"; then
+	# Run in a subshell: _hysteria_mgr_register_json calls json_init, which
+	# would otherwise wipe netifd's config JSON right before ppp_generic_setup.
+	if ! ( _hysteria_mgr_register_json ) >> "$setupfile"; then
 		rm -f "$setupfile"
 		return 1
 	fi

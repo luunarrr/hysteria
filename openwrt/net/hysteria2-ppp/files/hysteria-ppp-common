@@ -1607,7 +1607,7 @@ hysteria_pin_claimed_elsewhere() {
 			if kill -0 "$pid" 2>/dev/null; then
 				return 0
 			fi
-		done < "$file"
+		done 2>/dev/null < "$file"
 	done
 	return 1
 }
@@ -1755,7 +1755,7 @@ hysteria_pins_sweep() {
 				hysteria_pin_log warn \
 					"$config: could not remove the server route pin $dst via ${gw:--} dev $dev"
 			fi
-		done < "$file"
+		done 2>/dev/null < "$file"
 
 		[ "$dropped" = 1 ] || continue
 

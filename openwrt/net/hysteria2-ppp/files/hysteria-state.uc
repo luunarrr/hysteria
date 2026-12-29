@@ -724,7 +724,8 @@ function on_attempt_end(iface, slot, pppd_exit, user_stop, now) {
 	if (!slot)
 		return { was_established: false, need_dns_sd: false, permanent: false };
 
-	let was_established = (slot.state == ST_CARRYING || slot.state == ST_CONNECTED);
+	let was_established = (slot.state == ST_CARRYING) ||
+		(slot.state == ST_CONNECTED && (!iface.multilink || (slot.role == 'holder' && iface.device_up && !iface.bundle_formed)));
 
 	slot.pid = null;
 	slot.client_pid = null;

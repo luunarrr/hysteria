@@ -552,11 +552,12 @@ run_dns_sd = function(iface, reason, done_cb) {
 	for (let e in iface.disc_entries)
 		push(args, e);
 
-	let sh_args = [ '-c', 'exec "$1" "$@" > "$HY_DNS_OUT" 2>/dev/null', 'hysteria-dns', HY_BIN ];
+	let err_file = out_file + '.err';
+	let sh_args = [ '-c', 'exec "$1" "$@" > "$HY_DNS_OUT" 2> "$HY_DNS_ERR"', 'hysteria-dns', HY_BIN ];
 	for (let a in args)
 		push(sh_args, a);
 
-	let env = { PATH: CHILD_ENV.PATH, HY_DNS_OUT: out_file };
+	let env = { PATH: CHILD_ENV.PATH, HY_DNS_OUT: out_file, HY_DNS_ERR: err_file };
 	let ifname_key = iface.interface;
 
 	log_info(sprintf('%s: running DNS SD (%s)', ifname_key, reason || 'refresh'));
@@ -564,7 +565,9 @@ run_dns_sd = function(iface, reason, done_cb) {
 	let proc = uloop.process('/bin/sh', sh_args, env, function(code) {
 		let cur = ifaces[ifname_key];
 		let raw = fs.readfile(out_file, 16384);
+		let err_raw = fs.readfile(err_file, 1024);
 		fs.unlink(out_file);
+		fs.unlink(err_file);
 
 		if (!cur)
 			return;
@@ -588,8 +591,18 @@ run_dns_sd = function(iface, reason, done_cb) {
 			}
 		}
 		else {
-			log_warn(sprintf('%s: DNS SD failed (exit %s); keeping existing %d slots',
-				ifname_key, ec == null ? '?' : '' + ec, length(cur.slots)));
+			let err_msg = '';
+			if (err_raw) {
+				for (let el in split(err_raw, '\n')) {
+					el = trim(el);
+					if (el != '') {
+						err_msg = ': ' + substr(el, 0, 160);
+						break;
+					}
+				}
+			}
+			log_warn(sprintf('%s: DNS SD failed (exit %s%s); keeping existing %d slots',
+				ifname_key, ec == null ? '?' : '' + ec, err_msg, length(cur.slots)));
 		}
 
 		if (done_cb)
@@ -607,6 +620,7 @@ run_dns_sd = function(iface, reason, done_cb) {
 	if (!proc) {
 		iface.dns_inflight = false;
 		fs.unlink(out_file);
+		fs.unlink(err_file);
 		if (done_cb)
 			done_cb(false);
 	}

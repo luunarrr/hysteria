@@ -1094,5 +1094,42 @@ run_setup
 chk "16f. pppd EXIT_USER_REQUEST (ERROR=5) does not poison floor; next ifup starts at slot 1" \
 	"$(hysteria_claim_slot "$CFG" 4)" "1"
 
+# --- 17. hysteria-mgr registration preserves netifd's JSON config object ------
+# Regression test: _hysteria_mgr_register_json calls json_init, so it MUST run
+# inside a subshell; otherwise it wipes pppname, keepalive_adaptive, username,
+# password, peerdns, etc. before ppp_generic_setup runs.
+
+json_add_boolean() { :; }
+json_add_int() { :; }
+json_add_array() { :; }
+json_close_array() { :; }
+json_add_object() { :; }
+json_close_object() { :; }
+json_dump() { printf '{"stub":true}\n'; }
+
+UBUS_LOG="$OUT/ubus.log"
+ubus() {
+	echo "$*" >> "$UBUS_LOG"
+	printf '{"ok":true}\n'
+}
+jsonfilter() {
+	printf 'true\n'
+}
+
+fresh
+rm -f "$UBUS_LOG"
+hysteria_mgr_running() { return 0; }
+json_add_string extra_server '198.51.100.20:443'
+run_setup
+chk "17a. setup with hysteria-mgr active succeeds" "$SETUP_RC" "0"
+has "17b. netifd JSON state survives hysteria_mgr_register (pppname, norelease, keepalive_adaptive, credentials)" \
+	"$(said "$STATE")" "${SEEDED}extra_server=198.51.100.20:443;pppname=hy-$CFG;norelease=1;keepalive_adaptive=0;"
+lacks "17c. ubus call argv never carries PPP password or Hysteria auth token" \
+	"$(said "$UBUS_LOG")" "pass word"
+lacks "17d. ubus call argv never carries Hysteria auth token" \
+	"$(said "$UBUS_LOG")" "token-1"
+chk "17e. setup payload file is cleaned up after registration" \
+	"$([ -e "$RUN/hysteria-mgr/$CFG.setup.json" ] && echo left || echo gone)" "gone"
+
 DONE=1
 exit $fail

@@ -184,4 +184,24 @@ let us_res = st.on_attempt_end(us_if, us_if.slots[0], null, true, 505);
 chk('4d. user stop leaves slot idle (not failed)', us_if.slots[0].state, 'idle');
 chk('4e. user stop flags user_stop=true', us_res.user_stop, true);
 
+// Multilink member reaching connected (session_up) then refused by bundle join
+// must NOT count as an established link drop (no spurious DNS SD trigger).
+let mr_if = st.new_interface('mr', {
+	multilink: true, max_links: 2, dns_discovery: true,
+	servers: [
+		{ server: '198.51.100.10:443', transport: 'udp' },
+		{ server: '198.51.100.11:443', transport: 'udp' }
+	]
+}, 600);
+let mr_h = st.on_dial_start(mr_if, mr_if.slots[0], 'holder', 4001, 600);
+st.on_client_event(mr_if, { slot_key: mr_if.slots[0].key, attempt_id: mr_h, type: 'session_up' }, 601);
+st.on_bundle_up(mr_if, { device: 'hy-mr', bundle: 'hysteria-mr' }, 602);
+let mr_m = st.on_dial_start(mr_if, mr_if.slots[1], 'member', 4002, 603);
+st.on_client_event(mr_if, { slot_key: mr_if.slots[1].key, attempt_id: mr_m, type: 'session_up' }, 604);
+st.on_member_pppd_line(mr_if, mr_if.slots[1], "Couldn't create ppp interface hy-mr: File exists", 605);
+let mr_res = st.on_attempt_end(mr_if, mr_if.slots[1], 1, false, 605);
+chk('4f. refused multilink member is not treated as established link drop',
+	(mr_res.was_established ? '1' : '0') + ':' + (mr_res.need_dns_sd ? '1' : '0') + ':' + mr_res.state,
+	'0:0:refused');
+
 exit(fail);
