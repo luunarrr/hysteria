@@ -262,15 +262,14 @@ function list_gate_names() {
 // Per-slot YAML generation (from interface template written by hysteria.sh)
 
 write_slot_yaml = function(iface, slot) {
-	if (slot.yaml && fs.stat(slot.yaml))
+	let tpl_path = iface.template_yaml || sprintf('%s/hysteria-%s.template.yaml', RUNDIR, iface.interface);
+	let dst = sprintf('%s/hysteria-%s-%d.yaml', RUNDIR, iface.interface, slot.slot);
+	if (slot.yaml && (!fs.stat(tpl_path) || slot.yaml == dst) && fs.stat(slot.yaml))
 		return true;
 
-	let tpl_path = iface.template_yaml || sprintf('%s/hysteria-%s.template.yaml', RUNDIR, iface.interface);
 	let tpl = fs.readfile(tpl_path, 32768);
 	if (!tpl)
 		return false;
-
-	let dst = sprintf('%s/hysteria-%s-%d.yaml', RUNDIR, iface.interface, slot.slot);
 	let tr = slot.transport || '';
 	let addr = slot.server;
 	let origin = slot.origin || '';
@@ -553,7 +552,7 @@ run_dns_sd = function(iface, reason, done_cb) {
 		push(args, e);
 
 	let err_file = out_file + '.err';
-	let sh_args = [ '-c', 'exec "$1" "$@" > "$HY_DNS_OUT" 2> "$HY_DNS_ERR"', 'hysteria-dns', HY_BIN ];
+	let sh_args = [ '-c', 'exec "$@" > "$HY_DNS_OUT" 2> "$HY_DNS_ERR"', 'hysteria-dns', HY_BIN ];
 	for (let a in args)
 		push(sh_args, a);
 
